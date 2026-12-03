@@ -16,9 +16,23 @@ import {
   Check,
   GitFork,
   BookOpen,
+  RotateCcw,
 } from "lucide-react";
 import { TrellisTask, DocOut } from "../types";
-import { getTask } from "../services/tauri";
+import { getTaskDocument, getTaskDocuments } from "../services/tauri";
+import {
+  createRequestGuard,
+  EMPTY_CONTENT,
+  errorMessage,
+  failedContent,
+  loadedContent,
+  loadingContent,
+  nextRetryToken,
+  NO_RETRY,
+  retryCountFor,
+  type ContentViewState,
+  type RetryToken,
+} from "./lazyContent";
 
 interface TaskDetailModalProps {
   task: TrellisTask | null;
@@ -47,9 +61,24 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
   onSelectTaskById,
   onOpenSpec,
 }) => {
+  // Only metadata is kept for the list; exactly one document's text is held at a time.
   const [docs, setDocs] = useState<DocOut[]>([]);
   const [activeDocIndex, setActiveDocIndex] = useState(0);
-  const [isLoadingDocs, setIsLoadingDocs] = useState(false);
+  const [docsLoading, setDocsLoading] = useState(false);
+  const [docsError, setDocsError] = useState<string | null>(null);
+  const [docRetry, setDocRetry] = useState<RetryToken>(NO_RETRY);
+  const [contentView, setContentView] = useState<ContentViewState>(EMPTY_CONTENT);
+  const [contentRetry, setContentRetry] = useState<RetryToken>(NO_RETRY);
+  const docsGuardRef = useRef(createRequestGuard());
+  const contentGuardRef = useRef(createRequestGuard());
+  const docsScopeRef = useRef("");
+
+  // A fresh task object with the same id/dir and mtime is not a content change.
+  const taskKey = task ? task.dir || task.id : "";
+  const documentScope = task ? `${projectPath}::${taskKey}::${task.mtime ?? ""}` : "";
+  const listAttempt = retryCountFor(docRetry, documentScope);
+  const contentAttempt = retryCountFor(contentRetry, documentScope);
+
   const [copiedTitle, setCopiedTitle] = useState(false);
   const [copiedDir, setCopiedDir] = useState(false);
   const [isArchiving, setIsArchiving] = useState(false);
@@ -214,30 +243,72 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
     }
   };
 
+  // Fetch metadata only. Clear everything on close, task change or project change.
   useEffect(() => {
-    if (!task) return;
+    docsGuardRef.current.invalidate();
+    contentGuardRef.current.invalidate();
+    docsScopeRef.current = "";
+    setDocs([]);
+    setActiveDocIndex(0);
+    setDocsError(null);
+    setContentView(EMPTY_CONTENT);
 
-    let isMounted = true;
-    setIsLoadingDocs(true);
+    if (!documentScope) {
+      setDocsLoading(false);
+      return;
+    }
+    const requestId = docsGuardRef.current.next();
+    setDocsLoading(true);
 
-    getTask(projectPath, task.dir || task.id)
-      .then((detail) => {
-        if (isMounted) {
-          setDocs(detail.docs || []);
-          setActiveDocIndex(0);
-        }
+    getTaskDocuments(projectPath, taskKey)
+      .then((metadata) => {
+        if (!docsGuardRef.current.isCurrent(requestId)) return;
+        docsScopeRef.current = documentScope;
+        setDocs(metadata);
+        setDocsLoading(false);
       })
       .catch((err) => {
-        console.error("Failed to load task details:", err);
-      })
-      .finally(() => {
-        if (isMounted) setIsLoadingDocs(false);
+        if (!docsGuardRef.current.isCurrent(requestId)) return;
+        console.error("[TaskDetailModal] Failed to load task documents:", err);
+        setDocsError(errorMessage(err));
+        setDocsLoading(false);
       });
 
     return () => {
-      isMounted = false;
+      docsGuardRef.current.invalidate();
     };
-  }, [task, projectPath]);
+  }, [documentScope, projectPath, taskKey, listAttempt]);
+
+  // Load the selected document on demand. Switching tabs/closing discards the
+  // previous text and invalidates any reply that is still in flight.
+  useEffect(() => {
+    const requestId = contentGuardRef.current.next();
+    const selected = docs[activeDocIndex];
+
+    if (!documentScope || !selected || docsScopeRef.current !== documentScope) {
+      setContentView(EMPTY_CONTENT);
+      return;
+    }
+    setContentView(loadingContent());
+
+    getTaskDocument(projectPath, taskKey, selected.name)
+      .then((text) => {
+        if (!contentGuardRef.current.isCurrent(requestId)) return;
+        setContentView(loadedContent(text));
+      })
+      .catch((err) => {
+        if (!contentGuardRef.current.isCurrent(requestId)) return;
+        console.error("[TaskDetailModal] Failed to load task document:", err);
+        setContentView(failedContent(errorMessage(err)));
+      });
+
+    return () => {
+      contentGuardRef.current.invalidate();
+    };
+  }, [documentScope, projectPath, taskKey, docs, activeDocIndex, contentAttempt]);
+
+  const retryDocs = () => setDocRetry((prev) => nextRetryToken(prev, documentScope));
+  const retryDocument = () => setContentRetry((prev) => nextRetryToken(prev, documentScope));
 
   if (!task) return null;
 
@@ -518,8 +589,22 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
 
         {/* Document Navigation Tabs */}
         <div className="px-5 pt-3 border-b border-gray-200 dark:border-trellis-darkBorder flex items-center gap-2 overflow-x-auto flex-shrink-0 bg-gray-50/50 dark:bg-gray-900/20 select-none">
-          {isLoadingDocs ? (
-            <div className="flex items-center gap-2 py-2 text-xs text-gray-400">
+          {docsError ? (
+            <div className="flex items-center gap-2 py-2 text-xs text-red-600 dark:text-red-400">
+              <span>Documents unavailable</span>
+              <button
+                type="button"
+                onClick={retryDocs}
+                className="flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-red-200 dark:border-red-900/60 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
+              >
+                <RotateCcw className="w-3 h-3" />
+                Retry
+              </button>
+            </div>
+          ) : docsLoading ? (
+            <div className="flex items-center gap-2 py-2 text-xs text-gray-400" aria-busy="true">
+              <div className="h-5 w-16 rounded-md bg-gray-200 dark:bg-gray-700 animate-pulse" />
+              <div className="h-5 w-14 rounded-md bg-gray-200 dark:bg-gray-700 animate-pulse" />
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
               <span>Loading documents...</span>
             </div>
@@ -543,17 +628,49 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
           )}
         </div>
 
-        {/* Markdown Document Content Area */}
+        {/* Markdown Document Content Area (only the selected document is retained) */}
         <div className="flex-1 min-h-0 overflow-y-auto p-6 text-sm text-gray-800 dark:text-gray-200 prose prose-indigo dark:prose-invert max-w-none">
-          {isLoadingDocs ? (
-            <div className="h-64 flex flex-col items-center justify-center gap-2 text-gray-400">
-              <Loader2 className="w-6 h-6 animate-spin text-indigo-500" />
-              <p className="text-xs">Loading document...</p>
+          {docsError ? (
+            <div role="alert" className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50/60 dark:bg-red-950/30 p-4 not-prose">
+              <p className="text-xs font-semibold text-red-700 dark:text-red-300">Could not load documents</p>
+              <p className="text-xs text-red-600 dark:text-red-400 mt-1">{docsError}</p>
+              <button
+                type="button"
+                onClick={retryDocs}
+                className="mt-3 flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-red-200 dark:border-red-900/60 bg-white dark:bg-gray-800 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Retry
+              </button>
             </div>
-          ) : docs[activeDocIndex] ? (
+          ) : docsLoading || contentView.loading ? (
+            <div className="space-y-3 py-2 not-prose" aria-busy="true">
+              <div className="h-5 w-1/2 rounded bg-gray-200 dark:bg-gray-700 animate-pulse" />
+              <div className="h-3 w-11/12 rounded bg-gray-200 dark:bg-gray-700 animate-pulse" />
+              <div className="h-3 w-full rounded bg-gray-200 dark:bg-gray-700 animate-pulse" />
+              <div className="h-3 w-4/5 rounded bg-gray-200 dark:bg-gray-700 animate-pulse" />
+              <div className="flex items-center gap-2 pt-2 text-xs text-gray-400">
+                <Loader2 className="w-4 h-4 animate-spin text-indigo-500" />
+                <span>Loading document...</span>
+              </div>
+            </div>
+          ) : contentView.error ? (
+            <div role="alert" className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50/60 dark:bg-red-950/30 p-4 not-prose">
+              <p className="text-xs font-semibold text-red-700 dark:text-red-300">Could not load document</p>
+              <p className="text-xs text-red-600 dark:text-red-400 mt-1">{contentView.error}</p>
+              <button
+                type="button"
+                onClick={retryDocument}
+                className="mt-3 flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-red-200 dark:border-red-900/60 bg-white dark:bg-gray-800 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Retry
+              </button>
+            </div>
+          ) : contentView.content !== null ? (
             <div className="markdown-body space-y-4">
               <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                {docs[activeDocIndex].content}
+                {contentView.content}
               </ReactMarkdown>
             </div>
           ) : (

@@ -20,7 +20,8 @@ use serde::Serialize;
 use session::{HookEvent, SessionRegistry};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -32,8 +33,53 @@ pub struct AppState {
     /* 项目发现缓存：list_projects / is_allowed_project 高频调用，避免每次重新扫 roots。
     TTL 2s，config 变更（roots/动态项目）时主动失效。 */
     projects_cache: Mutex<ProjectsCache>,
-    /* AST + Co-Change codegraph cache keyed by project root */
-    codegraph_cache: Mutex<HashMap<PathBuf, codegraph::ProjectCodeGraphCache>>,
+    /* AST + Co-Change codegraph cache：小容量 LRU（见 CODEGRAPH_CACHE_CAP）。
+    Arc 共享，命中不复制整张图；roots/config 变更时清空并递增 epoch。 */
+    codegraph_cache: Mutex<CodeGraphCache>,
+    /* 缓存代际：config/roots 变更 +1；构建中的旧代际结果不得写回（防 stale 覆盖）。 */
+    codegraph_epoch: AtomicU64,
+}
+
+/* 内存保护：同时只保留最近使用的 N 个项目 codegraph（图 + AST 可能很大）。 */
+const CODEGRAPH_CACHE_CAP: usize = 2;
+
+#[derive(Default)]
+struct CodeGraphCache {
+    entries: HashMap<PathBuf, Arc<codegraph::ProjectCodeGraphCache>>,
+    /* 最近使用顺序：末尾最新；容量很小，Vec 足够。 */
+    order: Vec<PathBuf>,
+}
+
+impl CodeGraphCache {
+    fn get(&mut self, key: &Path) -> Option<Arc<codegraph::ProjectCodeGraphCache>> {
+        let value = self.entries.get(key).cloned()?;
+        self.touch(key);
+        Some(value)
+    }
+
+    fn touch(&mut self, key: &Path) {
+        if let Some(pos) = self.order.iter().position(|stored| stored == key) {
+            let stored = self.order.remove(pos);
+            self.order.push(stored);
+        }
+    }
+
+    fn insert(&mut self, key: PathBuf, value: Arc<codegraph::ProjectCodeGraphCache>) {
+        if self.entries.insert(key.clone(), value).is_some() {
+            self.touch(&key);
+        } else {
+            self.order.push(key);
+        }
+        while self.order.len() > CODEGRAPH_CACHE_CAP {
+            let oldest = self.order.remove(0);
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
 }
 
 #[derive(Default)]
@@ -334,9 +380,35 @@ fn is_allowed_project(state: &AppState, project: &str) -> bool {
 
 fn save_state(state: &AppState) -> Result<(), String> {
     let cfg = lock_or_recover(&state.config).clone();
+    /* Config mutations are already committed in memory; invalidate before disk I/O can fail. */
+    invalidate_codegraph_cache(state);
     config::save(&cfg)?;
     invalidate_projects_cache(state);
     Ok(())
+}
+
+/* roots/config 变化：清空 codegraph 缓存并递增代际，让在途构建结果自动作废。 */
+fn invalidate_codegraph_cache(state: &AppState) {
+    state.codegraph_epoch.fetch_add(1, Ordering::SeqCst);
+    lock_or_recover(&state.codegraph_cache).clear();
+}
+
+/* 仅当构建期间没有发生 invalidation 时才写回，避免旧图覆盖新配置下的缓存。 */
+fn store_codegraph_cache(
+    state: &AppState,
+    epoch: u64,
+    project_dir: PathBuf,
+    value: Arc<codegraph::ProjectCodeGraphCache>,
+) -> bool {
+    if state.codegraph_epoch.load(Ordering::SeqCst) != epoch {
+        return false;
+    }
+    let mut cache = lock_or_recover(&state.codegraph_cache);
+    if state.codegraph_epoch.load(Ordering::SeqCst) != epoch {
+        return false;
+    }
+    cache.insert(project_dir, value);
+    true
 }
 
 fn now_seconds() -> i64 {
@@ -836,7 +908,12 @@ async fn pick_folder(app: AppHandle) -> Option<String> {
 
 #[tauri::command]
 fn add_root(state: State<AppState>, path: String) -> Result<RootsOut, String> {
-    let dir = expand(&path);
+    add_root_to_state(&state, &path)
+}
+
+/* 可单测的 roots 变更核心：新增 root 后失效项目发现缓存与 codegraph 缓存。 */
+fn add_root_to_state(state: &AppState, path: &str) -> Result<RootsOut, String> {
+    let dir = expand(path);
     if !dir.is_dir() {
         return Err("Directory does not exist or is not readable".into());
     }
@@ -848,17 +925,22 @@ fn add_root(state: State<AppState>, path: String) -> Result<RootsOut, String> {
     }
     let roots = cfg.roots.clone();
     drop(cfg);
-    save_state(&state)?;
+    save_state(state)?;
     Ok(RootsOut { roots })
 }
 
 #[tauri::command]
 fn remove_root(state: State<AppState>, path: String) -> Result<RootsOut, String> {
+    remove_root_from_state(&state, &path)
+}
+
+/* 移除 root：清空 codegraph（该 root 下的项目可能已不可访问），并作废在途构建。 */
+fn remove_root_from_state(state: &AppState, path: &str) -> Result<RootsOut, String> {
     let mut cfg = lock_or_recover(&state.config);
-    cfg.roots.retain(|r| r != &path);
+    cfg.roots.retain(|r| r != path);
     let roots = cfg.roots.clone();
     drop(cfg);
-    save_state(&state)?;
+    save_state(state)?;
     Ok(RootsOut { roots })
 }
 
@@ -960,28 +1042,23 @@ async fn get_or_build_codegraph(
     state: &State<'_, AppState>,
     project_dir: PathBuf,
     force_refresh: bool,
-) -> Result<codegraph::ProjectCodeGraphCache, String> {
+) -> Result<Arc<codegraph::ProjectCodeGraphCache>, String> {
+    let epoch = state.codegraph_epoch.load(Ordering::SeqCst);
     let existing = if force_refresh {
         None
     } else {
-        state
-            .codegraph_cache
-            .lock()
-            .map_err(|e| format!("CodeGraph cache lock error: {e}"))?
-            .get(&project_dir)
-            .cloned()
+        lock_or_recover(&state.codegraph_cache).get(&project_dir)
     };
 
     let build_dir = project_dir.clone();
     let refreshed = tauri::async_runtime::spawn_blocking(move || {
-        codegraph::build_or_refresh_cache(&build_dir, existing.as_ref())
+        codegraph::build_or_refresh_cache(&build_dir, existing.as_deref())
     })
     .await
     .map_err(|e| format!("CodeGraph worker failed: {e}"))?;
 
-    if let Ok(mut guard) = state.codegraph_cache.lock() {
-        guard.insert(project_dir, refreshed.clone());
-    }
+    let refreshed = Arc::new(refreshed);
+    store_codegraph_cache(state, epoch, project_dir, refreshed.clone());
     Ok(refreshed)
 }
 
@@ -1032,99 +1109,116 @@ async fn search_code_symbols(
     Ok(matches)
 }
 
-pub(crate) fn scan_specs_in_root(spec_root: &Path) -> Vec<SpecOut> {
-    let mut specs = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(spec_root) {
-        for e in entries.flatten() {
-            let path = e.path();
-            if path
-                .file_name()
-                .map(|n| n.to_string_lossy().starts_with('.'))
-                .unwrap_or(false)
-            {
-                continue;
-            }
+/* 有效行数（非空、非注释、非模板占位）：填写状态阈值判断用。 */
+fn count_spec_real_lines(content: &str) -> usize {
+    content
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty()
+                && !t.starts_with("<!--")
+                && !t.contains("To be filled")
+                && !t.contains("To fill")
+        })
+        .count()
+}
 
-            // 支持直接位于 .trellis/spec/ 根目录的规范（如 design-system.md, index.md, architecture.md）
-            if path.is_file() && path.extension().map(|x| x == "md").unwrap_or(false) {
-                let name = path
+/* 扫描 .trellis/spec/。include_content=false 时 content 置空（只返回元数据）；
+query 非空时按 name/category/content 大小写不敏感过滤（对齐前端搜索）。
+逐文件读取并在过滤后立即丢弃正文，避免 listing 时把全部规范内容常驻内存。 */
+fn scan_specs_in_root_filtered(
+    spec_root: &Path,
+    include_content: bool,
+    query: Option<&str>,
+) -> Vec<SpecOut> {
+    let needle = query
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(|q| q.to_lowercase());
+    let mut specs = Vec::new();
+    {
+        let mut push_spec = |rel_path: String, name: String, category: String, content: String| {
+            let matches = needle.as_ref().is_none_or(|needle| {
+                name.to_lowercase().contains(needle)
+                    || category.to_lowercase().contains(needle)
+                    || content.to_lowercase().contains(needle)
+            });
+            if !matches {
+                return;
+            }
+            let real_lines = count_spec_real_lines(&content);
+            let paths = crate::scan::extract_spec_paths(&content);
+            specs.push(SpecOut {
+                path: rel_path,
+                name,
+                category,
+                filled: real_lines >= 40,
+                line_count: real_lines,
+                referenced_by: 0,
+                content: if include_content {
+                    content
+                } else {
+                    String::new()
+                },
+                paths,
+            });
+        };
+        if let Ok(entries) = std::fs::read_dir(spec_root) {
+            for e in entries.flatten() {
+                let path = e.path();
+                if path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().starts_with('.'))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+
+                // 支持直接位于 .trellis/spec/ 根目录的规范（如 design-system.md, index.md, architecture.md）
+                if path.is_file() && path.extension().map(|x| x == "md").unwrap_or(false) {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let content = std::fs::read_to_string(&path).unwrap_or_default();
+                    push_spec(
+                        name.clone(),
+                        if name == "index.md" {
+                            "Overview".into()
+                        } else {
+                            name.trim_end_matches(".md").to_string()
+                        },
+                        "spec".into(),
+                        content,
+                    );
+                    continue;
+                }
+
+                if !path.is_dir() {
+                    continue;
+                }
+                let dir = path;
+                let category = dir
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let content = std::fs::read_to_string(&path).unwrap_or_default();
-                let real_lines = content
-                    .lines()
-                    .filter(|l| {
-                        let t = l.trim();
-                        !t.is_empty()
-                            && !t.starts_with("<!--")
-                            && !t.contains("To be filled")
-                            && !t.contains("To fill")
-                    })
-                    .count();
-                let rel_path = name.clone();
-                let paths = crate::scan::extract_spec_paths(&content);
-                specs.push(SpecOut {
-                    path: rel_path,
-                    name: if name == "index.md" {
-                        "Overview".into()
-                    } else {
-                        name.trim_end_matches(".md").to_string()
-                    },
-                    category: "spec".into(),
-                    filled: real_lines >= 40,
-                    line_count: real_lines,
-                    referenced_by: 0,
-                    content,
-                    paths,
-                });
-                continue;
-            }
-
-            if !path.is_dir() {
-                continue;
-            }
-            let dir = path;
-            let category = dir
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if let Ok(inner) = std::fs::read_dir(&dir) {
-                for f in inner.flatten() {
-                    let p = f.path();
-                    if p.extension().map(|x| x == "md").unwrap_or(false) {
-                        let name = p
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        let content = std::fs::read_to_string(&p).unwrap_or_default();
-                        /* 填写状态：有效行数（非空、非注释）超过阈值算「已沉淀经验」 */
-                        let real_lines = content
-                            .lines()
-                            .filter(|l| {
-                                let t = l.trim();
-                                !t.is_empty()
-                                    && !t.starts_with("<!--")
-                                    && !t.contains("To be filled")
-                                    && !t.contains("To fill")
-                            })
-                            .count();
-                        let rel_path = format!("{}/{}", category, name);
-                        let paths = crate::scan::extract_spec_paths(&content);
-                        specs.push(SpecOut {
-                            path: rel_path,
-                            name: if name == "index.md" {
+                if let Ok(inner) = std::fs::read_dir(&dir) {
+                    for f in inner.flatten() {
+                        let p = f.path();
+                        if p.extension().map(|x| x == "md").unwrap_or(false) {
+                            let name = p
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let content = std::fs::read_to_string(&p).unwrap_or_default();
+                            let rel_path = format!("{}/{}", category, name);
+                            let display_name = if name == "index.md" {
                                 category.clone()
                             } else {
                                 name.trim_end_matches(".md").to_string()
-                            },
-                            category: category.clone(),
-                            filled: real_lines >= 40,
-                            line_count: real_lines,
-                            referenced_by: 0,
-                            content,
-                            paths,
-                        });
+                            };
+                            push_spec(rel_path, display_name, category.clone(), content);
+                        }
                     }
                 }
             }
@@ -1134,9 +1228,21 @@ pub(crate) fn scan_specs_in_root(spec_root: &Path) -> Vec<SpecOut> {
     specs
 }
 
+pub(crate) fn scan_specs_in_root(spec_root: &Path) -> Vec<SpecOut> {
+    scan_specs_in_root_filtered(spec_root, true, None)
+}
+
 pub(crate) fn list_specs_for_project(project_dir: &Path) -> Vec<SpecOut> {
+    list_specs_for_project_filtered(project_dir, true, None)
+}
+
+pub(crate) fn list_specs_for_project_filtered(
+    project_dir: &Path,
+    include_content: bool,
+    query: Option<&str>,
+) -> Vec<SpecOut> {
     let spec_root = project_dir.join(".trellis").join("spec");
-    let mut specs = scan_specs_in_root(&spec_root);
+    let mut specs = scan_specs_in_root_filtered(&spec_root, include_content, query);
     if specs.is_empty() {
         return specs;
     }
@@ -1168,9 +1274,78 @@ fn list_specs(state: State<AppState>, project: String) -> Result<Vec<SpecOut>, S
     Ok(list_specs_for_project(&expand(&project)))
 }
 
+/* 规范列表元数据（content 恒为空）+ 后端全文搜索。
+list_specs 保留全文语义给仍需要它的调用方；新前端列表/搜索走这里。 */
+#[tauri::command]
+fn list_spec_summaries(
+    state: State<AppState>,
+    project: String,
+    query: Option<String>,
+) -> Result<Vec<SpecOut>, String> {
+    if !is_allowed_project(&state, &project) {
+        return Err("Project not found in scanned directories".into());
+    }
+    let query = query.as_deref().filter(|q| !q.trim().is_empty());
+    Ok(list_specs_for_project_filtered(
+        &expand(&project),
+        false,
+        query,
+    ))
+}
+
+/* 读取单个规范正文：canonical confinement 到 .trellis/spec/，拒绝绝对路径、
+`..` 穿越、隐藏文件与 symlink 逃逸。 */
+fn read_spec_content(project_dir: &Path, rel_path: &str) -> Result<String, String> {
+    let spec_root = project_dir.join(".trellis").join("spec");
+    let canonical_root = spec_root
+        .canonicalize()
+        .map_err(|_| "Spec directory does not exist".to_string())?;
+    let normalized = rel_path.trim().replace('\\', "/");
+    if normalized.is_empty() {
+        return Err("Spec path is required".into());
+    }
+    if Path::new(&normalized).is_absolute() {
+        return Err("Spec path must be relative".into());
+    }
+    if normalized.split('/').any(|segment| {
+        segment.is_empty() || segment == "." || segment == ".." || segment.starts_with('.')
+    }) {
+        return Err("Spec path is outside the spec directory".into());
+    }
+    if !normalized.ends_with(".md") {
+        return Err("Spec must be a markdown file".into());
+    }
+    let canonical_file = spec_root
+        .join(&normalized)
+        .canonicalize()
+        .map_err(|_| "Spec does not exist".to_string())?;
+    if !canonical_file.starts_with(&canonical_root) {
+        return Err("Spec path is outside the spec directory".into());
+    }
+    if !canonical_file.is_file() {
+        return Err("Spec does not exist".into());
+    }
+    std::fs::read_to_string(&canonical_file).map_err(|e| format!("Failed to read spec: {e}"))
+}
+
+#[tauri::command]
+fn get_spec_content(
+    state: State<AppState>,
+    project: String,
+    path: String,
+) -> Result<String, String> {
+    if !is_allowed_project(&state, &project) {
+        return Err("Project not found in scanned directories".into());
+    }
+    read_spec_content(&expand(&project), &path)
+}
+
 // 扫描项目中所有 design.md 并返回负向决策/避坑档案（DeepSeek discipline）
 #[tauri::command]
-fn list_pitfalls(state: State<AppState>, project: String) -> Result<Vec<scan::PitfallEntry>, String> {
+fn list_pitfalls(
+    state: State<AppState>,
+    project: String,
+) -> Result<Vec<scan::PitfallEntry>, String> {
     if !is_allowed_project(&state, &project) {
         return Err("Project not found in scanned directories".into());
     }
@@ -1228,8 +1403,7 @@ fn compute_spec_groups(relations: &[TaskRelation]) -> Vec<SpecGroup> {
 }
 
 // 收集任务目录下的所有 markdown：根目录 *.md（含 acceptance-report-*）+ research/*.md
-fn collect_docs(task_dir: &Path) -> Vec<DocOut> {
-    const MAX_CHARS: usize = 120_000; // 单文档截断保护
+fn discover_task_doc_names(task_dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(task_dir) {
         for e in entries.flatten() {
@@ -1247,61 +1421,136 @@ fn collect_docs(task_dir: &Path) -> Vec<DocOut> {
             }
         }
     }
-    // 固定顺序：prd/design/implement 优先，报告其次，调研再其次，其余按名字
-    let rank = |n: &str| match n {
+    names.sort_by(|a, b| task_doc_rank(a).cmp(&task_doc_rank(b)).then(a.cmp(b)));
+    names.truncate(24);
+    names
+}
+
+fn task_doc_rank(name: &str) -> u8 {
+    match name {
         "prd.md" => 0,
         "design.md" => 1,
         "implement.md" => 2,
-        _ if n.starts_with("acceptance-report") => 3,
-        _ if n.starts_with("research/") => 4,
+        _ if name.starts_with("acceptance-report") => 3,
+        _ if name.starts_with("research/") => 4,
         _ => 5,
-    };
-    names.sort_by(|a, b| rank(a).cmp(&rank(b)).then(a.cmp(b)));
+    }
+}
 
-    let label = |n: &str| -> String {
-        match n {
-            "prd.md" => "PRD".into(),
-            "design.md" => "DESIGN".into(),
-            "implement.md" => "IMPLEMENT".into(),
-            _ if n.starts_with("acceptance-report") => {
-                let stem = n.trim_end_matches(".md");
-                let num = stem
-                    .trim_start_matches("acceptance-report")
-                    .trim_matches('-');
-                if num.is_empty() {
-                    "Acceptance Report".into()
-                } else {
-                    format!("Report {}", num)
-                }
-            }
-            _ if n.starts_with("research/") => {
-                format!(
-                    "Research · {}",
-                    n.trim_start_matches("research/").trim_end_matches(".md")
-                )
-            }
-            _ => n.trim_end_matches(".md").to_string(),
-        }
-    };
-
-    names
-        .into_iter()
-        .take(24) // 文档数量保护
-        .filter_map(|n| {
-            let content = std::fs::read_to_string(task_dir.join(&n)).ok()?;
-            let content = if content.chars().count() > MAX_CHARS {
-                let cut: String = content.chars().take(MAX_CHARS).collect();
-                format!("{}\n\n...(Document truncated due to length)", cut)
+fn task_doc_label(name: &str) -> String {
+    match name {
+        "prd.md" => "PRD".into(),
+        "design.md" => "DESIGN".into(),
+        "implement.md" => "IMPLEMENT".into(),
+        _ if name.starts_with("acceptance-report") => {
+            let stem = name.trim_end_matches(".md");
+            let num = stem
+                .trim_start_matches("acceptance-report")
+                .trim_matches('-');
+            if num.is_empty() {
+                "Acceptance Report".into()
             } else {
-                content
-            };
+                format!("Report {}", num)
+            }
+        }
+        _ if name.starts_with("research/") => format!(
+            "Research · {}",
+            name.trim_start_matches("research/").trim_end_matches(".md")
+        ),
+        _ => name.trim_end_matches(".md").to_string(),
+    }
+}
+
+const MAX_TASK_DOC_CHARS: usize = 120_000;
+
+fn read_task_doc_body(path: &Path) -> Result<String, String> {
+    let content =
+        std::fs::read_to_string(path).map_err(|e| format!("Failed to read document: {e}"))?;
+    if content.chars().count() > MAX_TASK_DOC_CHARS {
+        let cut: String = content.chars().take(MAX_TASK_DOC_CHARS).collect();
+        Ok(format!("{}\n\n...(Document truncated due to length)", cut))
+    } else {
+        Ok(content)
+    }
+}
+
+fn collect_docs(task_dir: &Path) -> Vec<DocOut> {
+    discover_task_doc_names(task_dir)
+        .into_iter()
+        .filter_map(|name| {
+            let content = read_task_doc_body(&task_dir.join(&name)).ok()?;
             Some(DocOut {
-                label: label(&n),
-                name: n,
+                label: task_doc_label(&name),
+                name,
                 content,
             })
         })
         .collect()
+}
+
+fn collect_doc_metadata(task_dir: &Path) -> Vec<DocOut> {
+    discover_task_doc_names(task_dir)
+        .into_iter()
+        .map(|name| DocOut {
+            label: task_doc_label(&name),
+            name,
+            content: String::new(),
+        })
+        .collect()
+}
+
+fn resolve_task_directory(project_dir: &Path, task_dir: &str) -> Result<PathBuf, String> {
+    let trellis = project_dir.join(".trellis");
+    let canonical_trellis = trellis
+        .canonicalize()
+        .map_err(|_| "Trellis directory does not exist".to_string())?;
+    let candidate = if task_dir.starts_with("research/") || task_dir.starts_with("research\\") {
+        trellis.join(task_dir)
+    } else {
+        trellis.join("tasks").join(task_dir)
+    };
+    let canonical_task = candidate
+        .canonicalize()
+        .map_err(|_| "Task directory does not exist".to_string())?;
+    if !canonical_task.starts_with(&canonical_trellis) || !canonical_task.is_dir() {
+        return Err("Task directory is outside the Trellis directory".into());
+    }
+    Ok(canonical_task)
+}
+
+fn resolve_task_document_path(task_dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let relative = name.replace('\\', "/");
+    let parts: Vec<_> = relative.split('/').collect();
+    let valid = (parts.len() == 1 && parts[0].ends_with(".md") && !parts[0].starts_with('.'))
+        || (parts.len() == 2
+            && parts[0] == "research"
+            && parts[1].ends_with(".md")
+            && !parts[1].starts_with('.'));
+    if !valid
+        || relative.starts_with('/')
+        || relative.contains(':')
+        || relative
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err("Invalid task document path".into());
+    }
+    let canonical_task = task_dir
+        .canonicalize()
+        .map_err(|_| "Task directory does not exist".to_string())?;
+    let canonical_file = task_dir
+        .join(relative)
+        .canonicalize()
+        .map_err(|_| "Document does not exist".to_string())?;
+    if !canonical_file.starts_with(&canonical_task) || !canonical_file.is_file() {
+        return Err("Document path is outside the task directory".into());
+    }
+    Ok(canonical_file)
+}
+
+fn read_task_document(task_dir: &Path, name: &str) -> Result<String, String> {
+    let path = resolve_task_document_path(task_dir, name)?;
+    read_task_doc_body(&path)
 }
 
 #[tauri::command]
@@ -1322,6 +1571,45 @@ fn get_task(state: State<AppState>, project: String, id: String) -> Result<TaskD
     };
     let docs = collect_docs(&task_full_dir);
     Ok(TaskDetail { task, docs })
+}
+
+#[tauri::command]
+fn get_task_documents(
+    state: State<AppState>,
+    project: String,
+    id: String,
+) -> Result<Vec<DocOut>, String> {
+    if !is_allowed_project(&state, &project) {
+        return Err("Project not found in scanned directories".into());
+    }
+    let project_dir = expand(&project);
+    let (tasks, _) = scan::scan_tasks_with_archived(&project_dir);
+    let task = tasks
+        .into_iter()
+        .find(|task| task.id == id || task.dir == id)
+        .ok_or_else(|| "Task does not exist".to_string())?;
+    let task_dir = resolve_task_directory(&project_dir, &task.dir)?;
+    Ok(collect_doc_metadata(&task_dir))
+}
+
+#[tauri::command]
+fn get_task_document(
+    state: State<AppState>,
+    project: String,
+    id: String,
+    name: String,
+) -> Result<String, String> {
+    if !is_allowed_project(&state, &project) {
+        return Err("Project not found in scanned directories".into());
+    }
+    let project_dir = expand(&project);
+    let (tasks, _) = scan::scan_tasks_with_archived(&project_dir);
+    let task = tasks
+        .into_iter()
+        .find(|task| task.id == id || task.dir == id)
+        .ok_or_else(|| "Task does not exist".to_string())?;
+    let task_dir = resolve_task_directory(&project_dir, &task.dir)?;
+    read_task_document(&task_dir, &name)
 }
 
 // 校验一个任务是否可归档：项目允许、任务是活跃任务（在 .trellis/tasks/ 下、非 archive/）、
@@ -1345,7 +1633,10 @@ fn resolve_archivable_task(
     /* 只允许归档活跃任务：archive/ 下已是归档，避免重复移动。 */
     let script = project_dir.join(".trellis").join("scripts").join("task.py");
     if !script.is_file() {
-        return Err(format!("Project is missing Trellis script: {}", script.display()));
+        return Err(format!(
+            "Project is missing Trellis script: {}",
+            script.display()
+        ));
     }
     Ok((project_dir, script))
 }
@@ -1428,11 +1719,7 @@ fn archive_task(
     Ok(true)
 }
 
-fn resolve_task_json(
-    state: &AppState,
-    project: &str,
-    task: &str,
-) -> Result<PathBuf, String> {
+fn resolve_task_json(state: &AppState, project: &str, task: &str) -> Result<PathBuf, String> {
     if !is_allowed_project(state, project) {
         return Err("Project not found in scanned directories".into());
     }
@@ -1528,7 +1815,9 @@ fn set_window_mode(
     width: Option<f64>,
     height: Option<f64>,
 ) -> Result<(), String> {
-    let window = app.get_webview_window("main").ok_or("Window does not exist")?;
+    let window = app
+        .get_webview_window("main")
+        .ok_or("Window does not exist")?;
     let position = window.outer_position().ok();
     if mode == "capsule" {
         /* 胶囊是紧凑交互态，保持固定尺寸（拉伸会破坏紧凑布局）。 */
@@ -1554,7 +1843,9 @@ fn set_window_mode(
 // 临时调整窗口尺寸（关联画布大展开用）；macOS 无边框窗口需先置可调整。
 #[tauri::command]
 fn set_window_size(app: AppHandle, width: f64, height: f64) -> Result<(), String> {
-    let window = app.get_webview_window("main").ok_or("Window does not exist")?;
+    let window = app
+        .get_webview_window("main")
+        .ok_or("Window does not exist")?;
     let position = window.outer_position().ok();
     if !cfg!(windows) {
         let _ = window.set_resizable(true);
@@ -1603,7 +1894,9 @@ fn capsule_window_size(expanded: bool) -> (f64, f64) {
 // 灵动岛展开/收起：原生窗口同步尺寸（消除透明点击死区）。
 #[tauri::command]
 fn set_capsule_expanded(app: AppHandle, expanded: bool) -> Result<(), String> {
-    let window = app.get_webview_window("main").ok_or("Window does not exist")?;
+    let window = app
+        .get_webview_window("main")
+        .ok_or("Window does not exist")?;
     let position = window.outer_position().ok();
     let (w, h) = capsule_window_size(expanded);
     window
@@ -1625,7 +1918,9 @@ fn hide_window(app: AppHandle) {
 // 顶部吸附：把窗口移动到当前屏幕顶部中央（紧凑/展开高度自适应当前尺寸）。
 #[tauri::command]
 fn snap_window_top(app: AppHandle) -> Result<(), String> {
-    let window = app.get_webview_window("main").ok_or("Window does not exist")?;
+    let window = app
+        .get_webview_window("main")
+        .ok_or("Window does not exist")?;
     let monitor = window
         .current_monitor()
         .map_err(|e| e.to_string())?
@@ -1656,7 +1951,9 @@ fn fit_target_height(content_h: f64) -> f64 {
 
 #[tauri::command]
 fn fit_window_height(app: AppHandle, height: f64) -> Result<(), String> {
-    let window = app.get_webview_window("main").ok_or("Window does not exist")?;
+    let window = app
+        .get_webview_window("main")
+        .ok_or("Window does not exist")?;
     let position = window.outer_position().ok();
     let scale = window.scale_factor().map_err(|e| e.to_string())?;
     let size = window.inner_size().map_err(|e| e.to_string())?;
@@ -1693,7 +1990,8 @@ pub fn run() {
                 runtime: Mutex::new(RuntimeStore::default()),
                 runtime_coord: RuntimeCoordinator::spawn(handle.clone()),
                 projects_cache: Mutex::new(ProjectsCache::default()),
-                codegraph_cache: Mutex::new(HashMap::new()),
+                codegraph_cache: Mutex::new(CodeGraphCache::default()),
+                codegraph_epoch: AtomicU64::new(0),
             });
 
             start_runtime_workers(app.handle());
@@ -1772,8 +2070,12 @@ pub fn run() {
             get_code_graph,
             search_code_symbols,
             list_specs,
+            list_spec_summaries,
+            get_spec_content,
             list_pitfalls,
             get_task,
+            get_task_documents,
+            get_task_document,
             archive_task,
             update_task_status,
             toggle_subtask,
@@ -1823,7 +2125,13 @@ mod tests {
         let labels: Vec<&str> = docs.iter().map(|d| d.label.as_str()).collect();
         assert_eq!(
             labels,
-            ["PRD", "IMPLEMENT", "Report 2", "Research · 竞品", "PEER_BRIEF"]
+            [
+                "PRD",
+                "IMPLEMENT",
+                "Report 2",
+                "Research · 竞品",
+                "PEER_BRIEF"
+            ]
         );
         assert_eq!(docs[0].content, "prd");
         assert_eq!(docs[3].name, "research/竞品.md");
@@ -1833,7 +2141,8 @@ mod tests {
 
     #[test]
     fn collect_docs_for_lean_trellis_research_directory() {
-        let dir = std::env::temp_dir().join(format!("trellis-card-lean-docs-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("trellis-card-lean-docs-{}", std::process::id()));
         let lean_task_dir = dir.join(".trellis").join("research").join("feature-x");
         std::fs::create_dir_all(&lean_task_dir).unwrap();
         std::fs::write(lean_task_dir.join("prd.md"), "# PRD: Feature X").unwrap();
@@ -2081,12 +2390,12 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".trellis/spec/frontend")).unwrap();
-        std::fs::write(root.join(".trellis/spec/design-system.md"), "# Design System\n").unwrap();
         std::fs::write(
-            root.join(".trellis/spec/frontend/ui.md"),
-            "# UI Spec\n",
+            root.join(".trellis/spec/design-system.md"),
+            "# Design System\n",
         )
         .unwrap();
+        std::fs::write(root.join(".trellis/spec/frontend/ui.md"), "# UI Spec\n").unwrap();
 
         let t1 = root.join(".trellis/research/task-one");
         let t2 = root.join(".trellis/research/task-two");
@@ -2326,7 +2635,8 @@ mod tests {
             runtime: Mutex::new(RuntimeStore::default()),
             runtime_coord: RuntimeCoordinator::new(),
             projects_cache: Mutex::new(ProjectsCache::default()),
-            codegraph_cache: Mutex::new(HashMap::new()),
+            codegraph_cache: Mutex::new(CodeGraphCache::default()),
+            codegraph_epoch: AtomicU64::new(0),
         }
     }
 
@@ -2490,7 +2800,11 @@ mod tests {
             "# Design System Spec\n\nColor Palette:\n- primary: indigo\n",
         )
         .unwrap();
-        std::fs::write(spec_root.join("index.md"), "# Project Guidelines Overview\n").unwrap();
+        std::fs::write(
+            spec_root.join("index.md"),
+            "# Project Guidelines Overview\n",
+        )
+        .unwrap();
 
         // 2. Subdirectory spec files
         std::fs::write(
@@ -2498,13 +2812,20 @@ mod tests {
             "# Component Guidelines\n",
         )
         .unwrap();
-        std::fs::write(spec_root.join("guides/pre-implementation-checklist.md"), "# Checklist\n").unwrap();
+        std::fs::write(
+            spec_root.join("guides/pre-implementation-checklist.md"),
+            "# Checklist\n",
+        )
+        .unwrap();
 
         let specs = scan_specs_in_root(&spec_root);
 
         // Assert that root specs are discovered and categorized under "spec"
         let ds = specs.iter().find(|s| s.path == "design-system.md");
-        assert!(ds.is_some(), "design-system.md should be discovered at root");
+        assert!(
+            ds.is_some(),
+            "design-system.md should be discovered at root"
+        );
         let ds_spec = ds.unwrap();
         assert_eq!(ds_spec.category, "spec");
         assert_eq!(ds_spec.name, "design-system");
@@ -2519,7 +2840,9 @@ mod tests {
         assert!(comp.is_some());
         assert_eq!(comp.unwrap().category, "frontend");
 
-        let guide = specs.iter().find(|s| s.path == "guides/pre-implementation-checklist.md");
+        let guide = specs
+            .iter()
+            .find(|s| s.path == "guides/pre-implementation-checklist.md");
         assert!(guide.is_some());
         assert_eq!(guide.unwrap().category, "guides");
 
@@ -2532,6 +2855,164 @@ mod tests {
         let allowed = platform::normalize_path(&root.join("alpha"));
         assert!(is_allowed_project(&state, &allowed.to_string_lossy()));
         assert!(!is_allowed_project(&state, "/tmp/not-an-allowed-project"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn codegraph_cache_evicts_lru_and_invalidation_rejects_stale_builds() {
+        let base = std::env::temp_dir().join(format!("trellis-card-lru-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut cache = CodeGraphCache::default();
+        let mut dirs = Vec::new();
+        for name in ["one", "two", "three"] {
+            let dir = base.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dirs.push(dir);
+        }
+        let graph = Arc::new(codegraph::build_or_refresh_cache(&dirs[0], None));
+        cache.insert(dirs[0].clone(), graph.clone());
+        cache.insert(dirs[1].clone(), graph.clone());
+        assert!(cache.get(&dirs[0]).is_some()); // make project one MRU
+        cache.insert(dirs[2].clone(), graph.clone());
+        assert!(!cache.entries.contains_key(&dirs[1]));
+        assert!(cache.entries.contains_key(&dirs[0]));
+        assert!(cache.entries.contains_key(&dirs[2]));
+        assert_eq!(cache.entries.len(), CODEGRAPH_CACHE_CAP);
+
+        let (_, state) = hook_fixture("cache-invalidation");
+        state
+            .codegraph_cache
+            .lock()
+            .unwrap()
+            .insert(dirs[0].clone(), graph.clone());
+        let old_epoch = state.codegraph_epoch.load(Ordering::SeqCst);
+        invalidate_codegraph_cache(&state);
+        assert_eq!(state.codegraph_epoch.load(Ordering::SeqCst), old_epoch + 1);
+        assert!(!store_codegraph_cache(
+            &state,
+            old_epoch,
+            dirs[1].clone(),
+            graph
+        ));
+        assert!(state.codegraph_cache.lock().unwrap().entries.is_empty());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn lazy_spec_listing_searches_content_and_rejects_escaping_paths() {
+        let root =
+            std::env::temp_dir().join(format!("trellis-card-lazy-spec-{}", std::process::id()));
+        let spec_root = root.join(".trellis/spec/tauri");
+        std::fs::create_dir_all(&spec_root).unwrap();
+        std::fs::write(
+            spec_root.join("ipc.md"),
+            "# Durable boundary\nneedle-in-body\n",
+        )
+        .unwrap();
+
+        let summaries = list_specs_for_project_filtered(&root, false, Some("needle-in-body"));
+        assert_eq!(summaries.len(), 1);
+        assert!(summaries[0].content.is_empty());
+        assert_eq!(
+            read_spec_content(&root, "tauri/ipc.md").unwrap(),
+            "# Durable boundary\nneedle-in-body\n"
+        );
+        assert!(read_spec_content(&root, "../outside.md").is_err());
+        assert!(read_spec_content(&root, "/etc/passwd").is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn lazy_task_metadata_is_body_free_and_selected_documents_are_truncated() {
+        let root =
+            std::env::temp_dir().join(format!("trellis-card-lazy-task-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("research")).unwrap();
+        // Invalid UTF-8 proves metadata enumeration does not read document bodies.
+        std::fs::write(root.join("prd.md"), [0xff, 0xfe]).unwrap();
+        std::fs::write(root.join("research/topic.md"), "# research body").unwrap();
+
+        let metadata = collect_doc_metadata(&root);
+        assert_eq!(metadata.len(), 2);
+        assert_eq!(metadata[0].name, "prd.md");
+        assert_eq!(metadata[0].label, "PRD");
+        assert!(metadata.iter().all(|doc| doc.content.is_empty()));
+        assert_eq!(
+            read_task_document(&root, "research/topic.md").unwrap(),
+            "# research body"
+        );
+        assert!(read_task_document(&root, "prd.md").is_err());
+
+        let unicode = "界".repeat(MAX_TASK_DOC_CHARS + 7);
+        std::fs::write(root.join("large.md"), &unicode).unwrap();
+        let truncated = read_task_document(&root, "large.md").unwrap();
+        assert!(truncated.starts_with(&"界".repeat(MAX_TASK_DOC_CHARS)));
+        assert!(truncated.ends_with("...(Document truncated due to length)"));
+        assert_eq!(
+            truncated
+                .trim_end_matches("\n\n...(Document truncated due to length)")
+                .chars()
+                .count(),
+            MAX_TASK_DOC_CHARS
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn lazy_task_document_paths_reject_traversal_absolute_and_symlink_escape() {
+        let root =
+            std::env::temp_dir().join(format!("trellis-card-lazy-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let task_dir = root.join("task");
+        let outside = root.join("outside.md");
+        std::fs::create_dir_all(task_dir.join("research")).unwrap();
+        std::fs::write(task_dir.join("prd.md"), "safe").unwrap();
+        std::fs::write(&outside, "outside").unwrap();
+
+        assert!(resolve_task_document_path(&task_dir, "../outside.md").is_err());
+        assert!(resolve_task_document_path(&task_dir, "/etc/passwd").is_err());
+        assert!(resolve_task_document_path(&task_dir, "research/../../outside.md").is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, task_dir.join("research/escape.md")).unwrap();
+            assert!(resolve_task_document_path(&task_dir, "research/escape.md").is_err());
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn task_directory_resolution_handles_active_archived_and_research_tasks() {
+        let root = std::env::temp_dir().join(format!(
+            "trellis-card-task-locations-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for rel in [
+            ".trellis/tasks/active-task",
+            ".trellis/tasks/archive/2026-03/archived-task",
+            ".trellis/research/research-task",
+        ] {
+            std::fs::create_dir_all(root.join(rel)).unwrap();
+        }
+        assert_eq!(
+            resolve_task_directory(&root, "active-task").unwrap(),
+            root.join(".trellis/tasks/active-task")
+                .canonicalize()
+                .unwrap()
+        );
+        assert_eq!(
+            resolve_task_directory(&root, "archive/2026-03/archived-task").unwrap(),
+            root.join(".trellis/tasks/archive/2026-03/archived-task")
+                .canonicalize()
+                .unwrap()
+        );
+        assert_eq!(
+            resolve_task_directory(&root, "research/research-task").unwrap(),
+            root.join(".trellis/research/research-task")
+                .canonicalize()
+                .unwrap()
+        );
+        assert!(resolve_task_directory(&root, "../outside").is_err());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

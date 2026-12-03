@@ -2,7 +2,7 @@
   "name": "trellis-card",
   "private": true,
   "type": "module",
-  "version": "1.0.13",
+  "version": "1.0.14",
   "description": "Read-only desktop observer for Trellis tasks and Agent activity",
   "scripts": {
     "dev": "vite",
@@ -11,7 +11,7 @@
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
-    "test": "npm run build:frontend && node --test test/smoke.test.js",
+    "test": "npm run build:frontend && node --test test/smoke.test.js test/lazy-content.test.js",
     "check": "tsc --noEmit"
   },
   "devDependencies": {

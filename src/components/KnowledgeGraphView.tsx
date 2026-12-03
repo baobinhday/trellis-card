@@ -32,7 +32,7 @@ import {
 } from "../types";
 import {
   listRelations,
-  listSpecs,
+  listSpecSummaries,
   normalizeSpecPath,
   getCodeGraph,
   searchCodeSymbols,
@@ -612,7 +612,7 @@ export const KnowledgeGraphView: React.FC<KnowledgeGraphViewProps> = ({
         if (graphMode === "task_spec") {
           const [relData, specData] = await Promise.all([
             listRelations(projectPath),
-            listSpecs(projectPath).catch(() => [] as SpecOut[]),
+            listSpecSummaries(projectPath).catch(() => [] as SpecOut[]),
           ]);
           setRelations(relData);
           setSpecs(specData);

@@ -2,6 +2,7 @@ import {
   ProjectInfo,
   TasksPayload,
   TaskDetail,
+  DocOut,
   TrellisTask,
   SpecOut,
   RelationsPayload,
@@ -76,6 +77,16 @@ export async function getTask(project: string, id: string): Promise<TaskDetail> 
   return await invokeTauri<TaskDetail>("get_task", { project, id });
 }
 
+// Fetch task document metadata without loading any document bodies.
+export async function getTaskDocuments(project: string, id: string): Promise<DocOut[]> {
+  return await invokeTauri<DocOut[]>("get_task_documents", { project, id });
+}
+
+// Fetch one task document body on demand.
+export async function getTaskDocument(project: string, id: string, name: string): Promise<string> {
+  return await invokeTauri<string>("get_task_document", { project, id, name });
+}
+
 // Archive a task
 export async function archiveTask(project: string, task: string): Promise<boolean> {
   return await invokeTauri<boolean>("archive_task", { project, task });
@@ -94,6 +105,16 @@ export async function toggleSubtask(project: string, task: string, index: number
 // List project specs (.trellis/spec/)
 export async function listSpecs(project: string): Promise<SpecOut[]> {
   return await invokeTauri<SpecOut[]>("list_specs", { project });
+}
+
+// Metadata-only spec list; optional query searches name, category and full text backend-side.
+export async function listSpecSummaries(project: string, query?: string): Promise<SpecOut[]> {
+  return await invokeTauri<SpecOut[]>("list_spec_summaries", { project, query: query ?? null });
+}
+
+// Fetch a single spec body on demand.
+export async function getSpecContent(project: string, path: string): Promise<string> {
+  return await invokeTauri<string>("get_spec_content", { project, path });
 }
 
 // List task dependencies and relation graphs
@@ -302,6 +323,20 @@ function getMockResponse<T>(cmd: string, args?: Record<string, unknown>): T {
       ],
     } as unknown as T;
   }
+  if (cmd === "get_task_documents") {
+    return [{
+      name: "prd.md",
+      label: "PRD",
+      content: "",
+      // Browser mode bodies are resolved by get_task_document.
+    }] as unknown as T;
+  }
+  if (cmd === "get_task_document") {
+    const id = args?.id as string;
+    const task = MOCK_TASKS.find((t) => t.id === id || t.dir === id) || MOCK_TASKS[0];
+    return ("# PRD: " + task.title + "\n\n" + task.description
+      + "\n\n## Requirements\n- Multi-project support\n- Kanban board view\n- PRD markdown viewer") as unknown as T;
+  }
   if (cmd === "pick_folder") {
     return "/home/b560/Project/test/trellis-card" as unknown as T;
   }
@@ -331,6 +366,20 @@ function getMockResponse<T>(cmd: string, args?: Record<string, unknown>): T {
         paths: ["src-tauri/**"],
       },
     ] as unknown as T;
+  }
+  if (cmd === "list_spec_summaries") {
+    const query = String(args?.query ?? "").trim().toLowerCase();
+    const all = getMockResponse<SpecOut[]>("list_specs");
+    return all
+      .filter((spec) => !query || spec.name.toLowerCase().includes(query)
+        || spec.category.toLowerCase().includes(query)
+        || spec.content.toLowerCase().includes(query))
+      .map(({ content: _content, ...spec }) => ({ ...spec, content: "" })) as unknown as T;
+  }
+  if (cmd === "get_spec_content") {
+    const path = String(args?.path ?? "");
+    const spec = getMockResponse<SpecOut[]>("list_specs").find((item) => item.path === path);
+    return (spec?.content ?? "") as unknown as T;
   }
   if (cmd === "list_relations") {
     const relationTasks = [
