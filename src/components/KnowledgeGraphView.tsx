@@ -39,6 +39,7 @@ import {
   listenToCodeGraphChanges,
   openInEditor,
 } from "../services/tauri";
+import { createRequestGuard } from "./lazyContent";
 
 interface KnowledgeGraphViewProps {
   projectPath: string;
@@ -597,6 +598,7 @@ export const KnowledgeGraphView: React.FC<KnowledgeGraphViewProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
   const hasLoadedRef = useRef<boolean>(false);
+  const requestGuardRef = useRef(createRequestGuard());
   const dragMovedRef = useRef<boolean>(false);
   const dragOriginRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
 
@@ -608,12 +610,15 @@ export const KnowledgeGraphView: React.FC<KnowledgeGraphViewProps> = ({
         setIsLoading(true);
       }
       setErrorMsg(null);
+      const requestId = requestGuardRef.current.next();
+      const isStale = () => !requestGuardRef.current.isCurrent(requestId);
       try {
         if (graphMode === "task_spec") {
           const [relData, specData] = await Promise.all([
             listRelations(projectPath),
             listSpecSummaries(projectPath).catch(() => [] as SpecOut[]),
           ]);
+          if (isStale()) return;
           setRelations(relData);
           setSpecs(specData);
         } else {
@@ -627,14 +632,16 @@ export const KnowledgeGraphView: React.FC<KnowledgeGraphViewProps> = ({
             includeCoChange,
             forceRefresh: options?.forceRefresh ?? false,
           });
+          if (isStale()) return;
           setCodeGraph(payload);
         }
         hasLoadedRef.current = true;
       } catch (err) {
+        if (isStale()) return;
         console.error("Failed to load graph:", err);
         setErrorMsg(err instanceof Error ? err.message : String(err));
       } finally {
-        setIsLoading(false);
+        if (!isStale()) setIsLoading(false);
       }
     },
     [projectPath, graphMode, focusNode, selectedTaskOverlay, egoHops, includeCoChange]

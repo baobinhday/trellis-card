@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { PitfallEntry } from "../types";
 import { listPitfalls } from "../services/tauri";
+import { createRequestGuard } from "./lazyContent";
 
 interface PitfallsViewProps {
   projectPath: string;
@@ -31,12 +32,12 @@ export const PitfallsView: React.FC<PitfallsViewProps> = ({
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [taskFilter, setTaskFilter] = useState<string>("ALL");
   const hasLoadedRef = useRef<boolean>(false);
-  const isFetchingRef = useRef<boolean>(false);
+  const requestGuardRef = useRef(createRequestGuard());
 
   const loadPitfalls = useCallback(
     async (isSilent = false) => {
-      if (!projectPath || isFetchingRef.current) return;
-      isFetchingRef.current = true;
+      if (!projectPath) return;
+      const requestId = requestGuardRef.current.next();
 
       if (!hasLoadedRef.current && !isSilent) {
         setIsLoading(true);
@@ -46,14 +47,16 @@ export const PitfallsView: React.FC<PitfallsViewProps> = ({
 
       try {
         const data = await listPitfalls(projectPath);
+        if (!requestGuardRef.current.isCurrent(requestId)) return;
         setPitfalls(data);
         hasLoadedRef.current = true;
       } catch (err) {
         console.error("Failed to load pitfalls:", err);
       } finally {
-        setIsLoading(false);
-        setIsRefreshing(false);
-        isFetchingRef.current = false;
+        if (requestGuardRef.current.isCurrent(requestId)) {
+          setIsLoading(false);
+          setIsRefreshing(false);
+        }
       }
     },
     [projectPath]

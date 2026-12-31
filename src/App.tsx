@@ -9,6 +9,7 @@ import { TaskDetailModal } from "./components/TaskDetailModal";
 import { SpecExplorerModal } from "./components/SpecExplorerModal";
 import { ProjectInfo, TrellisTask, ActiveView } from "./types";
 import packageJson from "../package.json";
+import { createRequestGuard } from "./components/lazyContent";
 import {
   listProjects,
   listTasks,
@@ -64,11 +65,24 @@ export const App: React.FC = () => {
     }
   }, [darkMode]);
 
+  // Track currently selected project path for background watcher and stale-reply checks
+  const selectedProjectPathRef = useRef<string | null>(null);
+  useEffect(() => {
+    selectedProjectPathRef.current = selectedProject?.path || null;
+  }, [selectedProject?.path]);
+
+  // Backend scans run concurrently, so replies can arrive out of order
+  const tasksGuardRef = useRef(createRequestGuard());
+  const projectsGuardRef = useRef(createRequestGuard());
+
   // Load all tasks for the selected project
   const loadTasks = useCallback(async (projectPath: string, options?: { silent?: boolean }) => {
     if (!options?.silent) {
       setIsLoading(true);
     }
+    // A reload of a project that is no longer selected must not replace the board
+    const requestId =
+      selectedProjectPathRef.current === projectPath ? tasksGuardRef.current.next() : null;
     try {
       const [activeRes, archivedRes] = await Promise.all([
         listTasks(projectPath).catch((e) => {
@@ -81,10 +95,14 @@ export const App: React.FC = () => {
         }),
       ]);
 
+      if (requestId !== null && !tasksGuardRef.current.isCurrent(requestId)) return;
+
       const tasks = activeRes.tasks || [];
       const archived = (archivedRes.tasks || []).map((t) => ({ ...t, archived: true }));
-      setActiveTasks(tasks);
-      setArchivedTasks(archived);
+      if (requestId !== null) {
+        setActiveTasks(tasks);
+        setArchivedTasks(archived);
+      }
 
       // Immediately sync active task count for this project in the sidebar and header
       const count = tasks.length;
@@ -104,12 +122,14 @@ export const App: React.FC = () => {
   }, []);
 
   // Fetch discovered projects on startup or refresh
-  const refreshProjects = useCallback(async (options?: { silent?: boolean }) => {
+  const refreshProjects = useCallback(async (options?: { silent?: boolean; rediscover?: boolean }) => {
     if (!options?.silent) {
       setIsLoading(true);
     }
+    const requestId = projectsGuardRef.current.next();
     try {
-      const projs = await listProjects();
+      const projs = await listProjects({ rediscover: options?.rediscover });
+      if (!projectsGuardRef.current.isCurrent(requestId)) return;
       setProjects(projs);
 
       setSelectedProject((prev) => {
@@ -144,18 +164,13 @@ export const App: React.FC = () => {
     refreshProjects();
   }, [refreshProjects]);
 
-  // Track currently selected project path for background watcher
-  const selectedProjectPathRef = useRef<string | null>(null);
-  useEffect(() => {
-    selectedProjectPathRef.current = selectedProject?.path || null;
-  }, [selectedProject?.path]);
-
   // Reload tasks when selected project changes
   useEffect(() => {
     if (selectedProject?.path) {
       localStorage.setItem("trellis_last_project", selectedProject.path);
       loadTasks(selectedProject.path);
     } else {
+      tasksGuardRef.current.invalidate();
       setActiveTasks([]);
       setArchivedTasks([]);
     }
@@ -356,7 +371,7 @@ export const App: React.FC = () => {
         onAddProject={handleAddProject}
         onRemoveProject={handleRemoveProject}
         onRefresh={async () => {
-          await refreshProjects();
+          await refreshProjects({ rediscover: true });
           if (selectedProject) {
             await loadTasks(selectedProject.path);
           }
@@ -386,7 +401,7 @@ export const App: React.FC = () => {
             if (selectedProject) {
               await loadTasks(selectedProject.path);
             }
-            await refreshProjects();
+            await refreshProjects({ rediscover: true });
             setRefreshKey((k) => k + 1);
           }}
           isLoading={isLoading}

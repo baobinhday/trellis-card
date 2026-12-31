@@ -10,6 +10,7 @@ mod platform;
 mod progress;
 mod runtime;
 mod scan;
+mod scan_cache;
 mod session;
 mod watch;
 
@@ -31,7 +32,7 @@ pub struct AppState {
     /* runtime 快照 build/flush 协调器：全触发源共用，串行 + debounce */
     runtime_coord: RuntimeCoordinator,
     /* 项目发现缓存：list_projects / is_allowed_project 高频调用，避免每次重新扫 roots。
-    TTL 2s，config 变更（roots/动态项目）时主动失效。 */
+    watcher 每 60s 重新发现并写回；config 变更（roots/动态项目）时主动失效。 */
     projects_cache: Mutex<ProjectsCache>,
     /* AST + Co-Change codegraph cache：小容量 LRU（见 CODEGRAPH_CACHE_CAP）。
     Arc 共享，命中不复制整张图；roots/config 变更时清空并递增 epoch。 */
@@ -86,9 +87,13 @@ impl CodeGraphCache {
 struct ProjectsCache {
     discovered: Vec<PathBuf>,
     generated_at: Option<Instant>,
+    /* 每次失效 +1：发现期间 config 变更时，旧结果不得写回。 */
+    epoch: u64,
 }
 
-const PROJECTS_CACHE_TTL: Duration = Duration::from_secs(2);
+/* 略大于 watcher 的重新发现周期（watch::REDISCOVER，60s）：正常由 watcher 续期，
+命令路径只在首次、失效后或 watcher 不可用时才自己扫 roots。 */
+const PROJECTS_CACHE_TTL: Duration = Duration::from_secs(90);
 
 #[derive(Default)]
 struct RuntimeStore {
@@ -106,6 +111,18 @@ struct RuntimeStore {
     /* 最近一次 coordinator flush 构建的快照缓存：get_runtime_snapshot 读它而非直接
     build，避免与 coordinator 并发扫描 / 旧快照覆盖新状态。首次（缓存空）由调用方直建。 */
     last_snapshot: Option<RuntimeSnapshot>,
+}
+
+impl RuntimeStore {
+    /* 是否存在仅因时间流逝就会改变快照的状态：存活会话或未过期的 action。 */
+    fn has_expiring_state(&self, now: i64) -> bool {
+        !self.sessions.is_empty() || self.actions.values().any(|record| record.is_fresh(now))
+    }
+}
+
+/* 文件变化后重建 runtime 快照（完成迁移检测依赖它），经 coordinator 去抖串行。 */
+pub(crate) fn request_runtime_flush(app: &AppHandle) {
+    app.state::<AppState>().runtime_coord.request();
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -277,29 +294,43 @@ pub(crate) fn discover_all(cfg: &AppConfig) -> Vec<PathBuf> {
     out
 }
 
-/* 带 TTL 的项目发现缓存：refresh 会连续对多个项目调用 list_tasks/list_relations/list_specs，
-每次都重新 discover_all 会 O(N²) 扫盘。缓存 2s 足够覆盖单次 refresh，config 变更时失效。 */
+/* 带 TTL 的项目发现缓存：发现要遍历 roots 下 3 层目录，单个大仓库就可能要几十毫秒，
+而 refresh 会连续调用多个命令。命中时只确认项目目录仍存在，已删除的项目立即消失。 */
 fn cached_discover_all(state: &AppState) -> Vec<PathBuf> {
-    let now = Instant::now();
-    {
+    let cached = {
         let cache = lock_or_recover(&state.projects_cache);
-        if let Some(t) = cache.generated_at {
-            if now.duration_since(t) < PROJECTS_CACHE_TTL {
-                return cache.discovered.clone();
-            }
+        cache
+            .generated_at
+            .filter(|at| at.elapsed() < PROJECTS_CACHE_TTL)
+            .map(|_| cache.discovered.clone())
+    };
+    match cached {
+        Some(mut projects) => {
+            projects.retain(|dir| scan::is_trellis_project(dir));
+            projects
         }
+        None => refresh_discovered_projects(state),
     }
-    let cfg = lock_or_recover(&state.config);
+}
+
+/* 无条件重新发现项目并写回缓存（watcher 周期任务、用户手动刷新）。
+扫盘期间不持有 config 锁，避免阻塞主线程上的同步命令。 */
+pub(crate) fn refresh_discovered_projects(state: &AppState) -> Vec<PathBuf> {
+    let epoch = lock_or_recover(&state.projects_cache).epoch;
+    let cfg = lock_or_recover(&state.config).clone();
     let discovered = discover_all(&cfg);
     let mut cache = lock_or_recover(&state.projects_cache);
-    cache.discovered = discovered.clone();
-    cache.generated_at = Some(now);
+    if cache.epoch == epoch {
+        cache.discovered = discovered.clone();
+        cache.generated_at = Some(Instant::now());
+    }
     discovered
 }
 
 fn invalidate_projects_cache(state: &AppState) {
     let mut cache = lock_or_recover(&state.projects_cache);
     cache.generated_at = None;
+    cache.epoch += 1;
 }
 
 fn project_dir_for_path(path: &Path) -> Option<PathBuf> {
@@ -321,6 +352,10 @@ fn project_dir_for_path(path: &Path) -> Option<PathBuf> {
 /* Hook 发现的项目不受 roots 限制，但仍必须是真正的 Trellis 项目目录。 */
 fn register_dynamic_project(state: &AppState, path: &str) -> Option<(PathBuf, bool)> {
     let project = project_dir_for_path(Path::new(path))?;
+    /* 高频路径（每个工具调用一次 hook）：已知项目不必重新扫 roots。 */
+    if contains_project(&cached_discover_all(state), &project) {
+        return Some((project, false));
+    }
     let mut cfg = lock_or_recover(&state.config);
     /* A root can itself be a Trellis project. In that case the scanner
     intentionally stops descending, so a child project must still be
@@ -367,7 +402,11 @@ fn discover_all_roots(cfg: &AppConfig) -> Vec<PathBuf> {
 }
 
 fn is_discovered_project(cfg: &AppConfig, project: &Path) -> bool {
-    discover_all_roots(cfg).iter().any(|found| {
+    contains_project(&discover_all_roots(cfg), project)
+}
+
+fn contains_project(projects: &[PathBuf], project: &Path) -> bool {
+    projects.iter().any(|found| {
         crate::platform::path_eq_ignore_case(&found.to_string_lossy(), &project.to_string_lossy())
     })
 }
@@ -788,35 +827,48 @@ fn start_runtime_workers(app: &AppHandle) {
     });
 
     /* 10s reconcile：覆盖 session 过期 → Stale/Idle 等无文件、无 hook 的状态迁移。
-    经 coordinator 串行 flush（不与 hook 事件并发）。 */
+    经 coordinator 串行 flush（不与 hook 事件并发）。没有会随时间过期的状态时跳过：
+    文件变化由 watcher、hook 事件由 apply_hook_events 各自触发 flush。 */
     let app_for_timer = app.clone();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_secs(10));
-        let state = app_for_timer.state::<AppState>();
-        state.runtime_coord.request();
+    std::thread::spawn(move || {
+        /* 首个周期必定 flush：记录各任务的初始状态，之后的完成迁移才能被识别。 */
+        let mut was_live = true;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            let state = app_for_timer.state::<AppState>();
+            let live = lock_or_recover(&state.runtime).has_expiring_state(now_seconds());
+            /* 过期后再 flush 一次，让「已消失」的状态也传达到快照。 */
+            if live || was_live {
+                state.runtime_coord.request();
+            }
+            was_live = live;
+        }
     });
 }
 
 #[tauri::command]
-fn get_runtime_snapshot(state: State<AppState>) -> RuntimeSnapshot {
-    /* 读 coordinator 最近 flush 的缓存快照，而非直接 build：
-    - 有缓存：返回（可能旧 250ms，但由事件/10s reconcile 补齐），并触发一次 coordinator
-      request 保持新鲜（异步，不阻塞本命令，避免与 flush 并发 build）；
-    - 无缓存（首次启动）：直接 build 一次初始化（reducer 副作用幂等，仅初始化）。
-    这保证所有「有事件活动」期间的 build 都经 coordinator 串行，消除重复扫描和
-    旧快照覆盖新状态。 */
-    let cached = lock_or_recover(&state.runtime).last_snapshot.clone();
-    match cached {
-        Some(snapshot) => {
-            state.runtime_coord.request();
-            snapshot
-        }
-        None => {
-            let snapshot = build_runtime_snapshot(&state);
-            lock_or_recover(&state.runtime).last_snapshot = Some(snapshot.clone());
-            snapshot
-        }
-    }
+async fn get_runtime_snapshot(app: AppHandle) -> Result<RuntimeSnapshot, String> {
+    run_blocking(app, move |state| {
+        /* 读 coordinator 最近 flush 的缓存快照，而非直接 build：
+        - 有缓存：返回（可能旧 250ms，但由事件/10s reconcile 补齐），并触发一次 coordinator
+          request 保持新鲜（异步，不阻塞本命令，避免与 flush 并发 build）；
+        - 无缓存（首次启动）：直接 build 一次初始化（reducer 副作用幂等，仅初始化）。
+        这保证所有「有事件活动」期间的 build 都经 coordinator 串行，消除重复扫描和
+        旧快照覆盖新状态。 */
+        let cached = lock_or_recover(&state.runtime).last_snapshot.clone();
+        Ok(match cached {
+            Some(snapshot) => {
+                state.runtime_coord.request();
+                snapshot
+            }
+            None => {
+                let snapshot = build_runtime_snapshot(state);
+                lock_or_recover(&state.runtime).last_snapshot = Some(snapshot.clone());
+                snapshot
+            }
+        })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -956,86 +1008,116 @@ fn open_url(url: String) -> Result<(), String> {
     open::that(&url).map_err(|error| format!("Failed to open URL: {error}"))
 }
 
+/* 同步命令跑在主线程，扫盘会冻住窗口：所有扫描类命令都经此移到 blocking 线程池。
+注意：命令因此可能乱序返回，前端必须丢弃过期响应（见 createRequestGuard）。 */
+async fn run_blocking<T, F>(app: AppHandle, work: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&AppState) -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(move || work(&app.state::<AppState>()))
+        .await
+        .map_err(|e| format!("Scan worker failed: {e}"))?
+}
+
+/* rediscover=true（用户手动刷新）：绕过项目发现缓存，新建的项目立即可见。 */
 #[tauri::command]
-fn list_projects(state: State<AppState>) -> Vec<scan::ProjectInfo> {
-    cached_discover_all(&state)
-        .iter()
-        .map(|dir| scan::project_info(dir))
-        .collect()
+async fn list_projects(
+    app: AppHandle,
+    rediscover: Option<bool>,
+) -> Result<Vec<scan::ProjectInfo>, String> {
+    run_blocking(app, move |state| {
+        let projects = if rediscover.unwrap_or(false) {
+            refresh_discovered_projects(state)
+        } else {
+            cached_discover_all(state)
+        };
+        Ok(projects.iter().map(|dir| scan::project_info(dir)).collect())
+    })
+    .await
 }
 
 #[tauri::command]
-fn list_tasks(state: State<AppState>, project: String) -> Result<TasksPayload, String> {
-    if !is_allowed_project(&state, &project) {
-        return Err("Project not found in scanned directories".into());
-    }
-    /* 默认只扫活跃任务：常规轮询不碰 archive/，避免全项目扫描被归档目录拖慢。
-    已归档任务由 list_archived 懒加载（前端勾选「显示已归档」/聚焦归档任务时调用）。 */
-    let (tasks, errors) = scan::scan_tasks(&expand(&project));
-    Ok(TasksPayload {
-        version: scan::tasks_version(&tasks),
-        tasks,
-        errors,
+async fn list_tasks(app: AppHandle, project: String) -> Result<TasksPayload, String> {
+    run_blocking(app, move |state| {
+        if !is_allowed_project(state, &project) {
+            return Err("Project not found in scanned directories".into());
+        }
+        /* 默认只扫活跃任务：常规轮询不碰 archive/，避免全项目扫描被归档目录拖慢。
+        已归档任务由 list_archived 懒加载（前端勾选「显示已归档」/聚焦归档任务时调用）。 */
+        let (tasks, errors) = scan::scan_tasks(&expand(&project));
+        Ok(TasksPayload {
+            version: scan::tasks_version(&tasks),
+            tasks,
+            errors,
+        })
     })
+    .await
 }
 
 /* 归档任务懒加载：只扫 archive/，返回独立 archivedVersion。
 前端合并回同一 project bucket 时，不得用 archivedVersion 覆盖活跃任务的 version。 */
 #[tauri::command]
-fn list_archived(state: State<AppState>, project: String) -> Result<ArchivedPayload, String> {
-    if !is_allowed_project(&state, &project) {
-        return Err("Project not found in scanned directories".into());
-    }
-    let (tasks, errors) = scan::scan_archived(&expand(&project));
-    Ok(ArchivedPayload {
-        version: scan::tasks_version(&tasks),
-        tasks,
-        errors,
+async fn list_archived(app: AppHandle, project: String) -> Result<ArchivedPayload, String> {
+    run_blocking(app, move |state| {
+        if !is_allowed_project(state, &project) {
+            return Err("Project not found in scanned directories".into());
+        }
+        let (tasks, errors) = scan::scan_archived(&expand(&project));
+        Ok(ArchivedPayload {
+            version: scan::tasks_version(&tasks),
+            tasks,
+            errors,
+        })
     })
+    .await
 }
 
 /* 任务关联视图数据：每个任务的 spec 引用 + dev_type/scope + 父子，以及被 ≥2 个
 活跃任务引用的共享 spec（共享地盘）。只统计活跃任务，归档不参与，避免过期 spec 污染。 */
 #[tauri::command]
-fn list_relations(state: State<AppState>, project: String) -> Result<RelationsPayload, String> {
-    if !is_allowed_project(&state, &project) {
-        return Err("Project not found in scanned directories".into());
-    }
-    /* 关联视图纳入归档任务（spec 共享 / 父子 / 内容树都覆盖归档），
-    归档任务的 spec_refs 可能引用已归档的 spec，但正是历史「地盘」的真实痕迹。
-    归档任务用 archived + dir 标记，前端 keyOf 用 dir 区分身份。 */
-    let (tasks, _) = scan::scan_tasks_with_archived(&expand(&project));
-    let task_relations: Vec<TaskRelation> = tasks
-        .iter()
-        .map(|t| TaskRelation {
-            id: t.id.clone(),
-            dir: t.dir.clone(),
-            title: t.title.clone(),
-            status: t.status.clone(),
-            phase: t.phase.clone(),
-            priority: Some(t.priority.clone()),
-            dev_type: t.dev_type.clone(),
-            scope: t.scope.clone(),
-            parent: t.parent.clone(),
-            children: t.children.clone(),
-            spec_refs: t.spec_refs.clone(),
-            file_refs: t.file_refs.clone(),
-            prd_refs: t.prd_refs.clone(),
-            subtasks: t.subtasks.clone(),
-            sessions: t.sessions.clone(),
-            progress: t.progress,
-            kind: t.kind.clone(),
-            archived: t.archived,
-            workflow: t.workflow.clone(),
+async fn list_relations(app: AppHandle, project: String) -> Result<RelationsPayload, String> {
+    run_blocking(app, move |state| {
+        if !is_allowed_project(state, &project) {
+            return Err("Project not found in scanned directories".into());
+        }
+        /* 关联视图纳入归档任务（spec 共享 / 父子 / 内容树都覆盖归档），
+        归档任务的 spec_refs 可能引用已归档的 spec，但正是历史「地盘」的真实痕迹。
+        归档任务用 archived + dir 标记，前端 keyOf 用 dir 区分身份。 */
+        let (tasks, _) = scan::scan_tasks_with_archived(&expand(&project));
+        let task_relations: Vec<TaskRelation> = tasks
+            .iter()
+            .map(|t| TaskRelation {
+                id: t.id.clone(),
+                dir: t.dir.clone(),
+                title: t.title.clone(),
+                status: t.status.clone(),
+                phase: t.phase.clone(),
+                priority: Some(t.priority.clone()),
+                dev_type: t.dev_type.clone(),
+                scope: t.scope.clone(),
+                parent: t.parent.clone(),
+                children: t.children.clone(),
+                spec_refs: t.spec_refs.clone(),
+                file_refs: t.file_refs.clone(),
+                prd_refs: t.prd_refs.clone(),
+                subtasks: t.subtasks.clone(),
+                sessions: t.sessions.clone(),
+                progress: t.progress,
+                kind: t.kind.clone(),
+                archived: t.archived,
+                workflow: t.workflow.clone(),
+            })
+            .collect();
+        let spec_groups = compute_spec_groups(&task_relations);
+        let prd_groups = compute_prd_groups(&task_relations);
+        Ok(RelationsPayload {
+            tasks: task_relations,
+            spec_groups,
+            prd_groups,
         })
-        .collect();
-    let spec_groups = compute_spec_groups(&task_relations);
-    let prd_groups = compute_prd_groups(&task_relations);
-    Ok(RelationsPayload {
-        tasks: task_relations,
-        spec_groups,
-        prd_groups,
     })
+    .await
 }
 
 async fn get_or_build_codegraph(
@@ -1267,30 +1349,36 @@ pub(crate) fn list_specs_for_project_filtered(
 // 项目通用规范地图：扫描 .trellis/spec/ 返回每个规范的路径、填写状态、
 // 被任务引用次数（trellis-update-spec 沉淀的团队知识资产）。
 #[tauri::command]
-fn list_specs(state: State<AppState>, project: String) -> Result<Vec<SpecOut>, String> {
-    if !is_allowed_project(&state, &project) {
-        return Err("Project not found in scanned directories".into());
-    }
-    Ok(list_specs_for_project(&expand(&project)))
+async fn list_specs(app: AppHandle, project: String) -> Result<Vec<SpecOut>, String> {
+    run_blocking(app, move |state| {
+        if !is_allowed_project(state, &project) {
+            return Err("Project not found in scanned directories".into());
+        }
+        Ok(list_specs_for_project(&expand(&project)))
+    })
+    .await
 }
 
 /* 规范列表元数据（content 恒为空）+ 后端全文搜索。
 list_specs 保留全文语义给仍需要它的调用方；新前端列表/搜索走这里。 */
 #[tauri::command]
-fn list_spec_summaries(
-    state: State<AppState>,
+async fn list_spec_summaries(
+    app: AppHandle,
     project: String,
     query: Option<String>,
 ) -> Result<Vec<SpecOut>, String> {
-    if !is_allowed_project(&state, &project) {
-        return Err("Project not found in scanned directories".into());
-    }
-    let query = query.as_deref().filter(|q| !q.trim().is_empty());
-    Ok(list_specs_for_project_filtered(
-        &expand(&project),
-        false,
-        query,
-    ))
+    run_blocking(app, move |state| {
+        if !is_allowed_project(state, &project) {
+            return Err("Project not found in scanned directories".into());
+        }
+        let query = query.as_deref().filter(|q| !q.trim().is_empty());
+        Ok(list_specs_for_project_filtered(
+            &expand(&project),
+            false,
+            query,
+        ))
+    })
+    .await
 }
 
 /* 读取单个规范正文：canonical confinement 到 .trellis/spec/，拒绝绝对路径、
@@ -1329,28 +1417,34 @@ fn read_spec_content(project_dir: &Path, rel_path: &str) -> Result<String, Strin
 }
 
 #[tauri::command]
-fn get_spec_content(
-    state: State<AppState>,
+async fn get_spec_content(
+    app: AppHandle,
     project: String,
     path: String,
 ) -> Result<String, String> {
-    if !is_allowed_project(&state, &project) {
-        return Err("Project not found in scanned directories".into());
-    }
-    read_spec_content(&expand(&project), &path)
+    run_blocking(app, move |state| {
+        if !is_allowed_project(state, &project) {
+            return Err("Project not found in scanned directories".into());
+        }
+        read_spec_content(&expand(&project), &path)
+    })
+    .await
 }
 
 // 扫描项目中所有 design.md 并返回负向决策/避坑档案（DeepSeek discipline）
 #[tauri::command]
-fn list_pitfalls(
-    state: State<AppState>,
+async fn list_pitfalls(
+    app: AppHandle,
     project: String,
 ) -> Result<Vec<scan::PitfallEntry>, String> {
-    if !is_allowed_project(&state, &project) {
-        return Err("Project not found in scanned directories".into());
-    }
-    let project_dir = expand(&project);
-    Ok(scan::scan_pitfalls(&project_dir))
+    run_blocking(app, move |state| {
+        if !is_allowed_project(state, &project) {
+            return Err("Project not found in scanned directories".into());
+        }
+        let project_dir = expand(&project);
+        Ok(scan::scan_pitfalls(&project_dir))
+    })
+    .await
 }
 
 // prd 显式跨任务引用（官方 FAQ Q25）：被引用的任务 → 引用它的任务列表。
@@ -1554,62 +1648,71 @@ fn read_task_document(task_dir: &Path, name: &str) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn get_task(state: State<AppState>, project: String, id: String) -> Result<TaskDetail, String> {
-    if !is_allowed_project(&state, &project) {
-        return Err("Project not found in scanned directories".into());
-    }
-    let project_dir = expand(&project);
-    let (tasks, _) = scan::scan_tasks_with_archived(&project_dir);
-    let task = tasks
-        .into_iter()
-        .find(|t| t.id == id || t.dir == id)
-        .ok_or_else(|| "Task does not exist".to_string())?;
-    let task_full_dir = if task.dir.starts_with("research/") || task.dir.starts_with("research\\") {
-        project_dir.join(".trellis").join(&task.dir)
-    } else {
-        project_dir.join(".trellis").join("tasks").join(&task.dir)
-    };
-    let docs = collect_docs(&task_full_dir);
-    Ok(TaskDetail { task, docs })
+async fn get_task(app: AppHandle, project: String, id: String) -> Result<TaskDetail, String> {
+    run_blocking(app, move |state| {
+        if !is_allowed_project(state, &project) {
+            return Err("Project not found in scanned directories".into());
+        }
+        let project_dir = expand(&project);
+        let (tasks, _) = scan::scan_tasks_with_archived(&project_dir);
+        let task = tasks
+            .into_iter()
+            .find(|t| t.id == id || t.dir == id)
+            .ok_or_else(|| "Task does not exist".to_string())?;
+        let task_full_dir = if task.dir.starts_with("research/") || task.dir.starts_with("research\\") {
+            project_dir.join(".trellis").join(&task.dir)
+        } else {
+            project_dir.join(".trellis").join("tasks").join(&task.dir)
+        };
+        let docs = collect_docs(&task_full_dir);
+        Ok(TaskDetail { task, docs })
+    })
+    .await
 }
 
 #[tauri::command]
-fn get_task_documents(
-    state: State<AppState>,
+async fn get_task_documents(
+    app: AppHandle,
     project: String,
     id: String,
 ) -> Result<Vec<DocOut>, String> {
-    if !is_allowed_project(&state, &project) {
-        return Err("Project not found in scanned directories".into());
-    }
-    let project_dir = expand(&project);
-    let (tasks, _) = scan::scan_tasks_with_archived(&project_dir);
-    let task = tasks
-        .into_iter()
-        .find(|task| task.id == id || task.dir == id)
-        .ok_or_else(|| "Task does not exist".to_string())?;
-    let task_dir = resolve_task_directory(&project_dir, &task.dir)?;
-    Ok(collect_doc_metadata(&task_dir))
+    run_blocking(app, move |state| {
+        if !is_allowed_project(state, &project) {
+            return Err("Project not found in scanned directories".into());
+        }
+        let project_dir = expand(&project);
+        let (tasks, _) = scan::scan_tasks_with_archived(&project_dir);
+        let task = tasks
+            .into_iter()
+            .find(|task| task.id == id || task.dir == id)
+            .ok_or_else(|| "Task does not exist".to_string())?;
+        let task_dir = resolve_task_directory(&project_dir, &task.dir)?;
+        Ok(collect_doc_metadata(&task_dir))
+    })
+    .await
 }
 
 #[tauri::command]
-fn get_task_document(
-    state: State<AppState>,
+async fn get_task_document(
+    app: AppHandle,
     project: String,
     id: String,
     name: String,
 ) -> Result<String, String> {
-    if !is_allowed_project(&state, &project) {
-        return Err("Project not found in scanned directories".into());
-    }
-    let project_dir = expand(&project);
-    let (tasks, _) = scan::scan_tasks_with_archived(&project_dir);
-    let task = tasks
-        .into_iter()
-        .find(|task| task.id == id || task.dir == id)
-        .ok_or_else(|| "Task does not exist".to_string())?;
-    let task_dir = resolve_task_directory(&project_dir, &task.dir)?;
-    read_task_document(&task_dir, &name)
+    run_blocking(app, move |state| {
+        if !is_allowed_project(state, &project) {
+            return Err("Project not found in scanned directories".into());
+        }
+        let project_dir = expand(&project);
+        let (tasks, _) = scan::scan_tasks_with_archived(&project_dir);
+        let task = tasks
+            .into_iter()
+            .find(|task| task.id == id || task.dir == id)
+            .ok_or_else(|| "Task does not exist".to_string())?;
+        let task_dir = resolve_task_directory(&project_dir, &task.dir)?;
+        read_task_document(&task_dir, &name)
+    })
+    .await
 }
 
 // 校验一个任务是否可归档：项目允许、任务是活跃任务（在 .trellis/tasks/ 下、非 archive/）、
@@ -2638,6 +2741,54 @@ mod tests {
             codegraph_cache: Mutex::new(CodeGraphCache::default()),
             codegraph_epoch: AtomicU64::new(0),
         }
+    }
+
+    #[test]
+    fn project_cache_hides_deleted_projects_and_rediscovers_on_demand() {
+        let root = std::env::temp_dir().join(format!(
+            "trellis-card-projects-cache-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let (old, new) = (root.join("old"), root.join("new"));
+        std::fs::create_dir_all(old.join(".trellis/tasks")).unwrap();
+        let state = state_with_project(&root);
+        assert_eq!(cached_discover_all(&state), vec![old.clone()]);
+
+        /* 新项目等到重新发现才出现；已删除的项目命中缓存时也立即消失。 */
+        std::fs::create_dir_all(new.join(".trellis/research")).unwrap();
+        std::fs::remove_dir_all(&old).unwrap();
+        assert!(cached_discover_all(&state).is_empty());
+        assert_eq!(refresh_discovered_projects(&state), vec![new.clone()]);
+        assert_eq!(cached_discover_all(&state), vec![new.clone()]);
+
+        /* config 变更后失效：移除 root 的项目不再被允许访问。 */
+        assert!(is_allowed_project(&state, &new.to_string_lossy()));
+        lock_or_recover(&state.config).roots.clear();
+        invalidate_projects_cache(&state);
+        assert!(!is_allowed_project(&state, &new.to_string_lossy()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn runtime_reconcile_is_needed_only_while_state_can_expire() {
+        let mut runtime = RuntimeStore::default();
+        assert!(!runtime.has_expiring_state(1_000));
+
+        runtime.actions.insert(
+            "p::t".into(),
+            ActionRecord {
+                action: TrellisAction::Implement,
+                updated_at: 1_000,
+            },
+        );
+        assert!(runtime.has_expiring_state(1_000));
+        assert!(!runtime.has_expiring_state(1_000_000));
+
+        runtime
+            .sessions
+            .apply(HookEvent::working("s", "p", Some("t"), 1_000));
+        assert!(runtime.has_expiring_state(1_000_000));
     }
 
     fn archive_fixture(tag: &str) -> (std::path::PathBuf, AppState) {

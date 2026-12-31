@@ -179,6 +179,10 @@ impl SessionRegistry {
         });
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.sessions.is_empty()
+    }
+
     pub fn latest_for_task(&self, project: &str, task_id: &str) -> Option<&AgentRuntime> {
         self.sessions
             .values()

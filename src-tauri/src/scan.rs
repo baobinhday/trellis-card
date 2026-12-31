@@ -1,8 +1,54 @@
 // .trellis 项目发现与 task.json 扫描。
+use crate::scan_cache::{FileProbes, ScanCache};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
+
+/// A task as parsed from its own directory. Everything that depends on other
+/// files (sessions, workflow defaults, links to sibling tasks) is applied per
+/// scan in `ScannedTask::new` / `resolve_lean_cross_refs`, never cached here.
+struct ParsedTask {
+    task: Task,
+    /// Only set for Lean tasks that take part in cross-reference resolution.
+    links: Option<LeanLinks>,
+}
+
+/// Possible references to sibling tasks, matched against known ids per scan.
+#[derive(Default)]
+struct LeanLinks {
+    parent_candidates: Vec<String>,
+    code_spans: Vec<String>,
+}
+
+static TASK_CACHE: LazyLock<ScanCache<ParsedTask>> = LazyLock::new(ScanCache::new);
+/// Refs of Lean documents that sit next to a migrated `legacy/task.json`.
+static LEAN_REFS_CACHE: LazyLock<ScanCache<LeanMarkdownRefs>> = LazyLock::new(ScanCache::new);
+
+struct ScannedTask {
+    task: Task,
+    parsed: Arc<ParsedTask>,
+}
+
+impl ScannedTask {
+    fn new(
+        parsed: Arc<ParsedTask>,
+        sessions: Vec<SessionInfo>,
+        developer_workflow: Option<&str>,
+        config_default_workflow: Option<&str>,
+    ) -> Self {
+        let mut task = parsed.task.clone();
+        task.sessions = sessions;
+        /* The cached task holds only its own pin; fall back to the defaults. */
+        task.workflow = resolve_task_workflow(
+            task.workflow.as_deref(),
+            developer_workflow,
+            config_default_workflow,
+        );
+        ScannedTask { task, parsed }
+    }
+}
 
 const SKIP_DIRS: [&str; 6] = [
     "node_modules",
@@ -347,7 +393,7 @@ fn normalize_markdown_token(raw: &str, project_prefix: Option<&str>) -> Option<S
     Some(s.to_string())
 }
 
-fn resolve_spec_token(seg: &str, project_dir: &Path) -> Option<String> {
+fn resolve_spec_token(seg: &str, project_dir: &Path, probes: &mut FileProbes) -> Option<String> {
     let rest = seg.strip_prefix(".trellis/spec/")?;
     let trimmed = rest.trim_end_matches('/');
     if trimmed.is_empty() {
@@ -358,8 +404,14 @@ fn resolve_spec_token(seg: &str, project_dir: &Path) -> Option<String> {
     }
     // Directory reference like `.trellis/spec/big-question/` -> resolve to `index.md` if present
     if seg.ends_with('/') || !trimmed.contains('.') {
-        let dir = project_dir.join(".trellis").join("spec").join(trimmed);
-        if dir.join("index.md").is_file() {
+        let index = project_dir
+            .join(".trellis")
+            .join("spec")
+            .join(trimmed)
+            .join("index.md");
+        let exists = index.is_file();
+        probes.push((index, exists));
+        if exists {
             return Some(format!(".trellis/spec/{}/index.md", trimmed));
         }
     }
@@ -436,10 +488,22 @@ fn collect_lean_markdown_files(task_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// Read the Lean documents of a task once, for every parser that needs them all.
+fn read_lean_docs(task_dir: &Path) -> Vec<(PathBuf, String)> {
+    collect_lean_markdown_files(task_dir)
+        .into_iter()
+        .filter_map(|path| {
+            let content = fs::read_to_string(&path).ok()?;
+            Some((path, content))
+        })
+        .collect()
+}
+
 fn collect_lean_markdown_refs(
     project_dir: &Path,
-    task_dir: &Path,
+    docs: &[(PathBuf, String)],
     self_id: &str,
+    probes: &mut FileProbes,
 ) -> LeanMarkdownRefs {
     let mut out = LeanMarkdownRefs::default();
     let mut seen_spec = std::collections::HashSet::new();
@@ -452,10 +516,7 @@ fn collect_lean_markdown_refs(
         .trim_end_matches('/')
         .to_string();
 
-    for md_path in collect_lean_markdown_files(task_dir) {
-        let Ok(content) = fs::read_to_string(&md_path) else {
-            continue;
-        };
+    for (_, content) in docs {
         for line in content.lines() {
             let norm = line.replace('\\', "/");
             for link_chunk in norm.split("](") {
@@ -466,7 +527,7 @@ fn collect_lean_markdown_refs(
                     let Some(seg) = normalize_markdown_token(raw_tok, Some(&project_norm)) else {
                         continue;
                     };
-                    if let Some(spec) = resolve_spec_token(&seg, project_dir) {
+                    if let Some(spec) = resolve_spec_token(&seg, project_dir, probes) {
                         push_unique(&mut out.spec_refs, &mut seen_spec, spec);
                         continue;
                     }
@@ -486,71 +547,62 @@ fn collect_lean_markdown_refs(
     out
 }
 
-/// Resolve backtick-quoted task slug mentions and explicit Parent headers across scanned Lean tasks.
-fn resolve_lean_cross_refs(project_dir: &Path, tasks: &mut [Task]) {
-    let known_ids: std::collections::HashSet<String> =
-        tasks.iter().map(|t| t.id.clone()).collect();
-    if known_ids.is_empty() {
-        return;
-    }
-
-    for task in tasks.iter_mut() {
-        if !task.dir.starts_with("research/") && !task.dir.starts_with("research\\") {
-            continue;
-        }
-        let task_dir = project_dir.join(".trellis").join(&task.dir);
-        if !is_lean_task_dir(&task_dir) || task_dir.join("task.json").is_file() {
-            continue;
-        }
-
-        let mut seen_prd: std::collections::HashSet<String> =
-            task.prd_refs.iter().cloned().collect();
-
-        for md_path in collect_lean_markdown_files(&task_dir) {
-            let Ok(content) = fs::read_to_string(&md_path) else {
-                continue;
-            };
-            let is_prd = md_path
-                .file_name()
-                .map(|n| n == "prd.md")
-                .unwrap_or(false);
-
-            for line in content.lines() {
-                // Check explicit `Parent:` header in prd.md
-                if is_prd && task.parent.is_none() {
-                    let trimmed = line.trim();
-                    let cleaned = trimmed
-                        .trim_start_matches('-')
-                        .trim()
-                        .replace("**", "");
-                    let lower = cleaned.to_lowercase();
-                    if let Some(rest) = lower
-                        .strip_prefix("parent:")
-                        .map(|_| cleaned.split_once(':').map(|x| x.1).unwrap_or(""))
-                    {
-                        for tok in rest.split(|c: char| {
-                            c.is_whitespace() || matches!(c, '`' | '"' | '\'' | ',' | ';' | '(' | ')')
-                        }) {
-                            let cand = tok.trim().trim_end_matches('/');
-                            if !cand.is_empty() && cand != task.id && known_ids.contains(cand) {
-                                task.parent = Some(cand.to_string());
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                // Match exact inline code spans like `` `game-splendor` `` or `` `board-game-core` ``
-                for (idx, span) in line.split('`').enumerate() {
-                    if idx % 2 == 1 {
-                        let cand = span.trim().trim_end_matches('/');
-                        if cand != task.id && known_ids.contains(cand) {
-                            push_unique(&mut task.prd_refs, &mut seen_prd, cand.to_string());
-                        }
-                    }
+/// Collect explicit `Parent:` headers of prd.md and inline code spans, in document order.
+fn collect_lean_links(docs: &[(PathBuf, String)]) -> LeanLinks {
+    let mut out = LeanLinks::default();
+    let mut seen_span = std::collections::HashSet::new();
+    for (path, content) in docs {
+        let is_prd = path.file_name().map(|n| n == "prd.md").unwrap_or(false);
+        for line in content.lines() {
+            if is_prd {
+                let cleaned = line.trim().trim_start_matches('-').trim().replace("**", "");
+                if cleaned.to_lowercase().starts_with("parent:") {
+                    let rest = cleaned.split_once(':').map(|x| x.1).unwrap_or("");
+                    out.parent_candidates.extend(
+                        rest.split(|c: char| {
+                            c.is_whitespace()
+                                || matches!(c, '`' | '"' | '\'' | ',' | ';' | '(' | ')')
+                        })
+                        .map(|tok| tok.trim().trim_end_matches('/'))
+                        .filter(|cand| !cand.is_empty())
+                        .map(str::to_string),
+                    );
                 }
             }
+
+            // Inline code spans like `` `game-splendor` `` or `` `board-game-core` ``
+            for span in line.split('`').skip(1).step_by(2) {
+                let cand = span.trim().trim_end_matches('/');
+                push_unique(&mut out.code_spans, &mut seen_span, cand.to_string());
+            }
         }
+    }
+    out
+}
+
+/// Resolve backtick-quoted task slug mentions and explicit Parent headers across scanned Lean tasks.
+/// Runs on every scan: the result depends on which sibling tasks exist right now.
+fn resolve_lean_cross_refs(scanned: Vec<ScannedTask>) -> Vec<Task> {
+    let known_ids: std::collections::HashSet<String> =
+        scanned.iter().map(|s| s.task.id.clone()).collect();
+
+    let mut tasks: Vec<Task> = Vec::with_capacity(scanned.len());
+    for ScannedTask { mut task, parsed } in scanned {
+        if let Some(links) = &parsed.links {
+            let is_sibling = |cand: &&String| **cand != task.id && known_ids.contains(*cand);
+            let parent = links.parent_candidates.iter().find(is_sibling).cloned();
+            let mentions: Vec<String> =
+                links.code_spans.iter().filter(is_sibling).cloned().collect();
+            if task.parent.is_none() {
+                task.parent = parent;
+            }
+            let mut seen_prd: std::collections::HashSet<String> =
+                task.prd_refs.iter().cloned().collect();
+            for id in mentions {
+                push_unique(&mut task.prd_refs, &mut seen_prd, id);
+            }
+        }
+        tasks.push(task);
     }
 
     // Symmetrically populate `children` for any resolved `parent` links
@@ -573,6 +625,7 @@ fn resolve_lean_cross_refs(project_dir: &Path, tasks: &mut [Task]) {
             }
         }
     }
+    tasks
 }
 
 fn count_md_in_dir(dir: &Path) -> usize {
@@ -811,6 +864,11 @@ fn is_directory(p: &Path) -> bool {
     fs::metadata(p).map(|m| m.is_dir()).unwrap_or(false)
 }
 
+pub fn is_trellis_project(dir: &Path) -> bool {
+    let trellis_dir = dir.join(".trellis");
+    is_directory(&trellis_dir.join("tasks")) || is_directory(&trellis_dir.join("research"))
+}
+
 /* 判断是否为 Trellis 初始化自带的 Bootstrap Guidelines 引导任务目录
 （默认目录名 00-bootstrap-guidelines）；对任务观察无意义，扫描时过滤。 */
 fn is_bootstrap_guidelines(dir_name: &str) -> bool {
@@ -835,8 +893,7 @@ pub fn discover_projects(root: &Path, max_depth: usize) -> Vec<PathBuf> {
             Ok(e) => e,
             Err(_) => continue,
         };
-        let trellis_dir = dir.join(".trellis");
-        if is_directory(&trellis_dir.join("tasks")) || is_directory(&trellis_dir.join("research")) {
+        if is_trellis_project(&dir) {
             found.push(dir);
         }
         for e in entries.flatten() {
@@ -1096,7 +1153,7 @@ pub fn scan_archived(project_dir: &Path) -> (Vec<Task>, Vec<String>) {
         );
     }
 
-    resolve_lean_cross_refs(project_dir, &mut tasks);
+    let mut tasks = resolve_lean_cross_refs(tasks);
 
     tasks.sort_by(|a, b| {
         a.created_at
@@ -1114,7 +1171,7 @@ fn scan_tasks_inner(project_dir: &Path, include_archived: bool) -> (Vec<Task>, V
     let mut tasks = Vec::new();
     let mut errors = Vec::new();
     if !is_directory(&tasks_dir) && !is_directory(&research_dir) {
-        return (tasks, errors);
+        return (Vec::new(), errors);
     }
     let sessions = scan_sessions(project_dir);
     let dev_workflow = read_developer_workflow(project_dir);
@@ -1125,7 +1182,7 @@ fn scan_tasks_inner(project_dir: &Path, include_archived: bool) -> (Vec<Task>, V
             Ok(e) => e,
             Err(err) => {
                 errors.push(format!("Cannot read {}: {}", tasks_dir.display(), err));
-                return (tasks, errors);
+                return (Vec::new(), errors);
             }
         };
         for e in entries.flatten() {
@@ -1210,7 +1267,7 @@ fn scan_tasks_inner(project_dir: &Path, include_archived: bool) -> (Vec<Task>, V
         }
     }
 
-    resolve_lean_cross_refs(project_dir, &mut tasks);
+    let mut tasks = resolve_lean_cross_refs(tasks);
 
     tasks.sort_by(|a, b| {
         a.created_at
@@ -1229,7 +1286,7 @@ fn scan_archived_dir(
     sessions: &std::collections::HashMap<String, Vec<SessionInfo>>,
     dev_workflow: Option<&str>,
     config_workflow: Option<&str>,
-    tasks: &mut Vec<Task>,
+    tasks: &mut Vec<ScannedTask>,
     errors: &mut Vec<String>,
 ) {
     let entries = match fs::read_dir(archive_dir) {
@@ -1294,19 +1351,16 @@ fn scan_task_dir(
     sessions: &std::collections::HashMap<String, Vec<SessionInfo>>,
     developer_workflow: Option<&str>,
     config_default_workflow: Option<&str>,
-    tasks: &mut Vec<Task>,
+    tasks: &mut Vec<ScannedTask>,
     errors: &mut Vec<String>,
 ) {
-    let task_json_path = task_path.join("task.json");
-    let raw: RawTask = match fs::read_to_string(&task_json_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-    {
-        Some(r) => r,
-        None => {
-            errors.push(format!("Skipping invalid task {}", dir_name));
-            return;
-        }
+    let parsed = TASK_CACHE.get_or_parse(task_path, || {
+        let task = parse_task_dir(dir_name, rel_dir, archived, task_path)?;
+        Some((ParsedTask { task, links: None }, Vec::new()))
+    });
+    let Some(parsed) = parsed else {
+        errors.push(format!("Skipping invalid task {}", dir_name));
+        return;
     };
     // 归档任务只读，不继承同 id 活跃任务的会话状态。
     let task_sessions = if archived {
@@ -1314,6 +1368,25 @@ fn scan_task_dir(
     } else {
         sessions.get(dir_name).cloned().unwrap_or_default()
     };
+    tasks.push(ScannedTask::new(
+        parsed,
+        task_sessions,
+        developer_workflow,
+        config_default_workflow,
+    ));
+}
+
+/// Parse a `task.json` task; `None` when the file is missing or invalid.
+fn parse_task_dir(
+    dir_name: &str,
+    rel_dir: &str,
+    archived: bool,
+    task_path: &Path,
+) -> Option<Task> {
+    let task_json_path = task_path.join("task.json");
+    let raw: RawTask = fs::read_to_string(&task_json_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())?;
     let excerpt = prd_excerpt(&task_path.join("prd.md"), 400);
     let artifacts = scan_artifacts(task_path);
     // 共享 spec 引用：implement.jsonl + check.jsonl 的并集，跨文件去重，仅 spec/ 路径计入。
@@ -1343,11 +1416,11 @@ fn scan_task_dir(
     };
     // prd 显式跨任务引用：prd.md 里 .trellis/tasks/<id>/ 路径（官方 FAQ Q25）。
     let prd_refs = collect_prd_refs(task_path);
-    tasks.push(build_task(
+    Some(build_task(
         dir_name,
         raw,
         mtime_ms(&task_json_path),
-        task_sessions,
+        Vec::new(),
         excerpt,
         artifacts,
         spec_refs,
@@ -1356,10 +1429,10 @@ fn scan_task_dir(
         TaskLocation {
             rel_dir,
             archived,
-            developer_workflow,
-            config_default_workflow,
+            developer_workflow: None,
+            config_default_workflow: None,
         },
-    ));
+    ))
 }
 
 fn is_lean_task_dir(path: &Path) -> bool {
@@ -1697,19 +1770,19 @@ fn lean_task_mtime(task_path: &Path) -> i64 {
     max_m
 }
 
-fn merge_lean_refs(task: &mut Task, extra: LeanMarkdownRefs) {
+fn merge_lean_refs(task: &mut Task, extra: &LeanMarkdownRefs) {
     let mut seen_spec: std::collections::HashSet<String> = task.spec_refs.iter().cloned().collect();
-    for s in extra.spec_refs {
-        push_unique(&mut task.spec_refs, &mut seen_spec, s);
+    for s in &extra.spec_refs {
+        push_unique(&mut task.spec_refs, &mut seen_spec, s.clone());
     }
     let mut seen_file: std::collections::HashSet<String> = task.file_refs.iter().cloned().collect();
-    for f in extra.file_refs {
-        push_unique(&mut task.file_refs, &mut seen_file, f);
+    for f in &extra.file_refs {
+        push_unique(&mut task.file_refs, &mut seen_file, f.clone());
     }
     let mut seen_prd: std::collections::HashSet<String> = task.prd_refs.iter().cloned().collect();
-    for p in extra.prd_refs {
-        if p != task.id {
-            push_unique(&mut task.prd_refs, &mut seen_prd, p);
+    for p in &extra.prd_refs {
+        if *p != task.id {
+            push_unique(&mut task.prd_refs, &mut seen_prd, p.clone());
         }
     }
 }
@@ -1724,24 +1797,53 @@ fn scan_lean_task_dir(
     sessions: &std::collections::HashMap<String, Vec<SessionInfo>>,
     developer_workflow: Option<&str>,
     config_default_workflow: Option<&str>,
-    tasks: &mut Vec<Task>,
+    tasks: &mut Vec<ScannedTask>,
 ) {
+    let parsed = TASK_CACHE.get_or_parse(task_path, || {
+        Some(parse_lean_task_dir(
+            project_dir,
+            dir_name,
+            rel_dir,
+            archived,
+            task_path,
+        ))
+    });
+    let Some(parsed) = parsed else {
+        return;
+    };
+    let task_sessions = if archived {
+        Vec::new()
+    } else {
+        sessions.get(dir_name).cloned().unwrap_or_default()
+    };
+    tasks.push(ScannedTask::new(
+        parsed,
+        task_sessions,
+        developer_workflow,
+        config_default_workflow,
+    ));
+}
+
+fn parse_lean_task_dir(
+    project_dir: &Path,
+    dir_name: &str,
+    rel_dir: &str,
+    archived: bool,
+    task_path: &Path,
+) -> (ParsedTask, FileProbes) {
     let title = parse_lean_title(task_path, dir_name);
     let (subtasks, status, progress, lane, kind, created_at) =
         parse_lean_subtasks_and_status(task_path, archived);
     let artifacts = scan_lean_artifacts(task_path);
     let excerpt = prd_excerpt(&task_path.join("prd.md"), 400);
     let mtime = lean_task_mtime(task_path);
-    let task_sessions = if archived {
-        Vec::new()
-    } else {
-        sessions.get(dir_name).cloned().unwrap_or_default()
-    };
     let phase = infer_phase(&status, &artifacts, true);
-    let workflow = resolve_task_workflow(None, developer_workflow, config_default_workflow);
-    let refs = collect_lean_markdown_refs(project_dir, task_path, dir_name);
+    let docs = read_lean_docs(task_path);
+    let mut probes = FileProbes::new();
+    let refs = collect_lean_markdown_refs(project_dir, &docs, dir_name, &mut probes);
+    let links = (!task_path.join("task.json").is_file()).then(|| collect_lean_links(&docs));
 
-    tasks.push(Task {
+    let task = Task {
         id: dir_name.to_string(),
         title,
         description: String::new(),
@@ -1767,7 +1869,7 @@ fn scan_lean_task_dir(
         partial: progress,
         kind: kind.to_string(),
         archived,
-        sessions: task_sessions,
+        sessions: Vec::new(),
         excerpt,
         artifacts,
         spec_refs: refs.spec_refs,
@@ -1775,8 +1877,9 @@ fn scan_lean_task_dir(
         prd_refs: refs.prd_refs,
         phase,
         dir: rel_dir.to_string(),
-        workflow,
-    });
+        workflow: None,
+    };
+    (ParsedTask { task, links }, probes)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1787,7 +1890,7 @@ fn scan_lean_archived_dir(
     sessions: &std::collections::HashMap<String, Vec<SessionInfo>>,
     developer_workflow: Option<&str>,
     config_default_workflow: Option<&str>,
-    tasks: &mut Vec<Task>,
+    tasks: &mut Vec<ScannedTask>,
     errors: &mut Vec<String>,
 ) {
     let entries = match fs::read_dir(archive_dir) {
@@ -1824,8 +1927,16 @@ fn scan_lean_archived_dir(
             );
             if tasks.len() > before_len && is_lean_task_dir(&path) {
                 if let Some(last) = tasks.last_mut() {
-                    let extra = collect_lean_markdown_refs(project_dir, &path, &last.id);
-                    merge_lean_refs(last, extra);
+                    /* Self references are dropped by merge_lean_refs. */
+                    let extra = LEAN_REFS_CACHE.get_or_parse(&path, || {
+                        let mut probes = FileProbes::new();
+                        let docs = read_lean_docs(&path);
+                        let refs = collect_lean_markdown_refs(project_dir, &docs, "", &mut probes);
+                        Some((refs, probes))
+                    });
+                    if let Some(extra) = extra {
+                        merge_lean_refs(&mut last.task, &extra);
+                    }
                 }
             }
         } else if path.join("task.json").is_file() {
@@ -2947,5 +3058,107 @@ paths: [src/index.ts, 'test/*.test.js', "docs/**"]
         assert!(strict.spec_refs.contains(&".trellis/spec/guides/lean-trellis-lifecycle.md".to_string()));
         assert!(strict.prd_refs.contains(&"support-lean-trellis".to_string()));
         assert!(strict.file_refs.contains(&"src-tauri/src/scan.rs".to_string()));
+    }
+
+    /* ---- Cache: per-scan inputs must stay live for unchanged tasks ---- */
+
+    #[cfg(unix)]
+    struct CacheFixture {
+        root: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl CacheFixture {
+        /// Two scans of a settled project, so later scans are served from cache.
+        fn new(tag: &str, prd: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "trellis-card-cached-scan-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let f = CacheFixture { root };
+            f.write("research/alpha/prd.md", prd);
+            f.settle();
+            f.task("alpha");
+            f.task("alpha");
+            f
+        }
+
+        fn write(&self, rel: &str, content: &str) {
+            let path = self.root.join(".trellis").join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+
+        fn settle(&self) {
+            crate::scan_cache::backdate(&self.root, std::time::Duration::from_secs(60));
+        }
+
+        fn done_subtasks(&self, id: &str) -> usize {
+            let done = |s: &&Subtask| s.status.as_deref() == Some("done");
+            self.task(id).subtasks.iter().filter(done).count()
+        }
+
+        fn task(&self, id: &str) -> Task {
+            let (tasks, _) = scan_tasks(&self.root);
+            tasks.into_iter().find(|t| t.id == id).unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for CacheFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_task_links_to_sibling_added_and_removed_later() {
+        let f = CacheFixture::new("sibling", "# Alpha\n\nParent: `beta`\n\nSee `beta`.\n");
+        assert_eq!(f.task("alpha").parent, None);
+
+        f.write("research/beta/prd.md", "# Beta\n");
+        let alpha = f.task("alpha");
+        assert_eq!(alpha.parent.as_deref(), Some("beta"));
+        assert_eq!(alpha.prd_refs, vec!["beta"]);
+        assert_eq!(f.task("beta").children, vec!["alpha"]);
+
+        fs::remove_dir_all(f.root.join(".trellis/research/beta")).unwrap();
+        let alpha = f.task("alpha");
+        assert_eq!(alpha.parent, None);
+        assert!(alpha.prd_refs.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_task_sees_new_spec_index_sessions_and_workflow() {
+        let f = CacheFixture::new("inputs", "# Alpha\n\nUses .trellis/spec/tauri/ rules.\n");
+        assert!(f.task("alpha").spec_refs.is_empty());
+
+        f.write("spec/tauri/index.md", "# Index\n");
+        f.write(
+            ".runtime/sessions/a.json",
+            r#"{"platform":"claude","last_seen_at":"2026-07-20T09:12:17Z","current_task":".trellis/research/alpha"}"#,
+        );
+        f.write("config.yaml", "default_workflow: lean\n");
+        let alpha = f.task("alpha");
+        assert_eq!(alpha.spec_refs, vec![".trellis/spec/tauri/index.md"]);
+        assert_eq!(alpha.sessions.len(), 1);
+        assert_eq!(alpha.workflow.as_deref(), Some("lean"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_task_reflects_checklist_toggle_of_equal_size() {
+        let f = CacheFixture::new("toggle", "# Alpha\n");
+        f.write("research/alpha/implement.md", "## 1. Checklist\n- [ ] one\n- [ ] two\n");
+        f.settle();
+        assert_eq!(f.done_subtasks("alpha"), 0);
+
+        f.write("research/alpha/implement.md", "## 1. Checklist\n- [x] one\n- [ ] two\n");
+        assert_eq!(f.done_subtasks("alpha"), 1);
+        f.write("research/alpha/implement.md", "## 1. Checklist\n- [x] one\n- [x] two\n");
+        assert_eq!(f.done_subtasks("alpha"), 2);
     }
 }
