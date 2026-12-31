@@ -4,7 +4,7 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 
 const DEBOUNCE: Duration = Duration::from_millis(300);
 const CODE_DEBOUNCE: Duration = Duration::from_millis(800);
@@ -59,8 +59,7 @@ pub fn is_relevant_task_event(path: &Path) -> bool {
 }
 
 // 当前所有 roots 下发现的项目的 .trellis 目录与主要源码目录集合
-fn discover_watch_dirs() -> Vec<PathBuf> {
-    let cfg = crate::config::load();
+fn discover_watch_dirs(app: &tauri::AppHandle) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let code_subdirs = [
         "src",
@@ -72,7 +71,7 @@ fn discover_watch_dirs() -> Vec<PathBuf> {
         "frontend",
         "scripts",
     ];
-    for proj in crate::discover_all(&cfg) {
+    for proj in crate::refresh_discovered_projects(&app.state::<crate::AppState>()) {
         let trellis = proj.join(".trellis");
         if trellis.is_dir() {
             dirs.push(trellis);
@@ -88,8 +87,12 @@ fn discover_watch_dirs() -> Vec<PathBuf> {
 }
 
 // 对齐监听集合与发现结果；返回集合是否有增删
-fn sync_watches(watcher: &mut RecommendedWatcher, watched: &mut Vec<PathBuf>) -> bool {
-    let desired = discover_watch_dirs();
+fn sync_watches(
+    app: &tauri::AppHandle,
+    watcher: &mut RecommendedWatcher,
+    watched: &mut Vec<PathBuf>,
+) -> bool {
+    let desired = discover_watch_dirs(app);
     let mut changed = false;
     // 摘除已消失的项目
     watched.retain(|p| {
@@ -132,7 +135,7 @@ pub fn spawn_watcher(app: tauri::AppHandle) {
             }
         };
         let mut watched: Vec<PathBuf> = Vec::new();
-        sync_watches(&mut watcher, &mut watched);
+        sync_watches(&app, &mut watcher, &mut watched);
         println!("[watch] Started, watching {} .trellis directories", watched.len());
 
         let mut dirty_at: Option<Instant> = None;
@@ -162,6 +165,7 @@ pub fn spawn_watcher(app: tauri::AppHandle) {
                     dirty_at = None;
                     let _ = app.emit(EVENT, ());
                     let _ = app.emit(RUNTIME_EVENT, ());
+                    crate::request_runtime_flush(&app);
                 }
             }
             if let Some(t) = code_dirty_at {
@@ -173,13 +177,14 @@ pub fn spawn_watcher(app: tauri::AppHandle) {
             // 每 60s 重新发现项目：增删时更新监听并通知前端（roots 变化靠这里收敛）
             if last_tick.elapsed() >= REDISCOVER {
                 last_tick = Instant::now();
-                if sync_watches(&mut watcher, &mut watched) {
+                if sync_watches(&app, &mut watcher, &mut watched) {
                     println!(
                         "[watch] Project set changed ({} projects), emitting tasks-changed",
                         watched.len()
                     );
                     let _ = app.emit(EVENT, ());
                     let _ = app.emit(RUNTIME_EVENT, ());
+                    crate::request_runtime_flush(&app);
                 }
             }
         }

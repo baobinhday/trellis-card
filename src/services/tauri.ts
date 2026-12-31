@@ -57,9 +57,12 @@ export async function removeRoot(path: string): Promise<{ roots: string[] }> {
   return await invokeTauri<{ roots: string[] }>("remove_root", { path });
 }
 
-// List all discovered Trellis projects
-export async function listProjects(): Promise<ProjectInfo[]> {
-  return await invokeTauri<ProjectInfo[]>("list_projects");
+// List all discovered Trellis projects. `rediscover` re-walks the root folders
+// instead of using the backend's cached project list.
+export async function listProjects(options?: { rediscover?: boolean }): Promise<ProjectInfo[]> {
+  return await invokeTauri<ProjectInfo[]>("list_projects", {
+    rediscover: options?.rediscover ?? false,
+  });
 }
 
 // List active tasks for a specific project
